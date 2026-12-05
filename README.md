@@ -45,6 +45,11 @@ package is `mcp_server_invokeai`. The old `invokeai-mcp-server` command
 (a Debian compatibility symlink) and `invokeai_mcp_server` module still work.
 Both commands support `--help` and `--version`; transport is always stdio.
 
+The Debian smoke test uses a fresh random MCprack secret key and an in-memory
+database. It invokes the Python CLI directly to avoid loading production
+configuration from `/etc/mcprack/env`; no service reconfiguration is needed
+for Jenkins or autopkgtest.
+
 ### Option 1: Install from PyPI
 
 The easiest way to install the InvokeAI MCP server:
