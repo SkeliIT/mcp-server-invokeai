@@ -10,8 +10,10 @@ import sys
 
 import httpx
 import pytest
+from mcp.types import ImageContent
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 EXTENSION = "cz.vitexsoftware.mcp"
 SERVER_UUID = "2a098b71-e4ec-441b-932a-b34212aaadba"
 
@@ -45,6 +47,32 @@ def test_every_tool_has_title_and_annotations(monkeypatch):
             assert a.destructive_hint is True
         for parameter in t.parameters.get("properties", {}).values():
             assert parameter.get("description")
+
+
+def test_generate_image_returns_standard_mcp_image_content(monkeypatch):
+    mod = importlib.import_module("mcp_server_invokeai.server")
+    importlib.reload(mod)
+
+    async def fake_graph(**kwargs):
+        return {}
+
+    async def fake_run(graph):
+        return "batch", "generated.png"
+
+    async def fake_url(name):
+        return "http://invoke.test/generated.png"
+
+    async def fake_content(name):
+        return ImageContent(data="aGVsbG8=", mimeType="image/png")
+
+    monkeypatch.setattr(mod, "create_text2img_graph", fake_graph)
+    monkeypatch.setattr(mod, "_run_graph", fake_run)
+    monkeypatch.setattr(mod, "get_image_url", fake_url)
+    monkeypatch.setattr(mod, "_image_content", fake_content)
+
+    result = asyncio.run(mod.mcp.call_tool("generate_image", {"prompt": "elf"}))
+    assert [item.type for item in result.content] == ["text", "image"]
+    assert result.content[1].data == "aGVsbG8="
 
 
 def test_read_only_mode_registers_only_read_tools(monkeypatch):

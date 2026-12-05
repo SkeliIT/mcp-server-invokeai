@@ -5,6 +5,7 @@ Provides tools for image generation using a local InvokeAI instance.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import ImageContent, TextContent, ToolAnnotations
 from pydantic import Field
 
 # Configure logging
@@ -30,6 +31,7 @@ DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_OUTPUT_CHARS = 16000
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
 
@@ -84,6 +86,35 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
             return result
     except httpx.HTTPError:
         raise ToolError("Cannot reach InvokeAI within the request timeout; check the API URL and service.") from None
+
+
+async def _image_content(image_name: str) -> ImageContent:
+    """Download generated output so the MCP client need not reach InvokeAI."""
+    mime_type = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".png": "image/png",
+    }.get(Path(image_name).suffix.lower(), "image/png")
+    try:
+        async with get_client().stream(
+            "GET", f"/api/v1/images/i/{quote(image_name, safe='')}/full"
+        ) as response:
+            if not response.is_success:
+                raise ToolError(f"InvokeAI returned HTTP {response.status_code} while downloading the image.")
+            declared_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if declared_type.startswith("image/"):
+                mime_type = declared_type
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                if len(body) + len(chunk) > MAX_IMAGE_BYTES:
+                    raise ToolError("Generated image exceeds the 10 MiB artifact limit.")
+                body.extend(chunk)
+    except httpx.HTTPError:
+        raise ToolError("Cannot download the generated image from InvokeAI.") from None
+    if not body:
+        raise ToolError("InvokeAI returned an empty generated image.")
+    return ImageContent(data=base64.b64encode(body).decode("ascii"), mimeType=mime_type)
 
 
 def _bounded_output(text: str) -> str:
@@ -949,7 +980,7 @@ async def generate_image(
     lora_key: Annotated[Optional[str], Field(description="LoRA model identifier (optional, for fine-tuned style control)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
-) -> str:
+) -> list[TextContent | ImageContent]:
     logger.info("Generating an image")
     graph = await create_text2img_graph(
         prompt=prompt, negative_prompt=negative_prompt, model_key=model_key,
@@ -961,10 +992,16 @@ async def generate_image(
     if image_name is None:
         raise ToolError("Image generation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(image_name)
-    return _bounded_output(
-        f"Image generated successfully!\n\nImage Name: {image_name}\nImage URL: {image_url}\n\n"
-        f"You can view the image at: {_view_url(image_name)}"
-    )
+    return [
+        TextContent(
+            type="text",
+            text=_bounded_output(
+                f"Image generated successfully!\n\nImage Name: {image_name}\nImage URL: {image_url}\n\n"
+                f"You can view the image at: {_view_url(image_name)}"
+            ),
+        ),
+        await _image_content(image_name),
+    ]
 
 
 async def img2img(
@@ -980,7 +1017,7 @@ async def img2img(
     lora_key: Annotated[Optional[str], Field(description="LoRA model identifier (optional, for fine-tuned style control)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
-) -> str:
+) -> list[TextContent | ImageContent]:
     logger.info("Transforming an image")
     image_name = await _resolve_image(image_path)
     graph = await create_img2img_graph(
@@ -993,24 +1030,36 @@ async def img2img(
     if result_name is None:
         raise ToolError("Image transformation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(result_name)
-    return _bounded_output(
-        f"Image transformation completed!\n\nOriginal: {image_name}\nResult: {result_name}\n"
-        f"Strength: {strength}\n\nImage URL: {image_url}\n\nView at: {_view_url(result_name)}"
-    )
+    return [
+        TextContent(
+            type="text",
+            text=_bounded_output(
+                f"Image transformation completed!\n\nOriginal: {image_name}\nResult: {result_name}\n"
+                f"Strength: {strength}\n\nImage URL: {image_url}\n\nView at: {_view_url(result_name)}"
+            ),
+        ),
+        await _image_content(result_name),
+    ]
 
 
 async def upscale_image_tool(
     image_path: Annotated[str, Field(description="Path to the image file to upscale, OR image_name from a previous generation", min_length=1, max_length=4096)],
     model_key: Annotated[Optional[str], Field(description="Upscaling model key to use (optional, uses default if not specified)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
-) -> str:
+) -> list[TextContent | ImageContent]:
     logger.info("Upscaling an image")
     image_name = await _resolve_image(image_path)
     upscaled = await upscale_image(image_name, model_key)
     image_url = await get_image_url(upscaled)
-    return _bounded_output(
-        f"Image upscaled successfully!\n\nOriginal: {image_name}\nUpscaled: {upscaled}\n\n"
-        f"Image URL: {image_url}\n\nView at: {_view_url(upscaled)}"
-    )
+    return [
+        TextContent(
+            type="text",
+            text=_bounded_output(
+                f"Image upscaled successfully!\n\nOriginal: {image_name}\nUpscaled: {upscaled}\n\n"
+                f"Image URL: {image_url}\n\nView at: {_view_url(upscaled)}"
+            ),
+        ),
+        await _image_content(upscaled),
+    ]
 
 
 if not READ_ONLY:
