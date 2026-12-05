@@ -5,7 +5,6 @@
 // Restricted to debian:trixie on amd64: python3-mcp (>= 2) and python3-fastmcp (>= 4) are only published for trixie amd64/i386.
 String[] distributions = [
     'debian:trixie',
-    // 'debian:forky', // Disabled: Forky is still unstable/research-only.
 ]
 
 String vendor = 'vitexsoftware'
@@ -342,6 +341,9 @@ distributions.each { distro ->
                                     }
                                     sh 'sudo rm -f /etc/apt/sources.list.d/local.list'
                                 }
+                                sh 'sudo apt-get -y install python3-pytest'
+                                sh 'debian/tests/smoke'
+                                sh 'debian/tests/unit'
                             }
                         }
                     }

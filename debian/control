@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Vítězslav Dvořák <info@vitexsoftware.cz>
 Build-Depends: debhelper-compat (= 13), dh-python, pybuild-plugin-pyproject, python3-all, python3-setuptools
 Standards-Version: 4.6.2
-Homepage: https://github.com/coinstax/invokeai-mcp-server
+Homepage: https://github.com/Vitexus/mcp-server-invokeai
 Vcs-Git: https://github.com/Vitexus/mcp-server-invokeai.git
 Vcs-Browser: https://github.com/Vitexus/mcp-server-invokeai
 
@@ -16,6 +16,8 @@ Depends: ${misc:Depends}, ${python3:Depends},
  python3-pydantic (>= 2),
  python3-httpx (>= 0.24.0),
 Provides: invokeai-mcp-server, python3-invokeai-mcp-server
+Replaces: invokeai-mcp-server (<< 1.0.2~), python3-invokeai-mcp-server (<< 1.0.2~)
+Breaks: invokeai-mcp-server (<< 1.0.2~), python3-invokeai-mcp-server (<< 1.0.2~)
 Description: MCP server for InvokeAI image generation
  Model Context Protocol (MCP) server that lets AI agents such as Claude
  Desktop and Claude Code generate images through a running InvokeAI

@@ -1,0 +1,476 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.vitexsoftware/mcp-server-invokeai",
+  "title": "InvokeAI MCP Server",
+  "description": "Generate, transform and upscale images through InvokeAI.",
+  "version": "1.0.2",
+  "websiteUrl": "https://github.com/Vitexus/mcp-server-invokeai",
+  "icons": [
+    {
+      "src": "https://raw.githubusercontent.com/Vitexus/mcp-server-invokeai/main/assets/com.vitexsoftware.mcp-server-invokeai.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
+  "repository": {
+    "url": "https://github.com/Vitexus/mcp-server-invokeai",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-server-invokeai",
+      "version": "1.0.2",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "INVOKEAI_BASE_URL",
+          "description": "InvokeAI HTTP(S) API URL, without credentials, query or fragment; local addresses are supported.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "http://127.0.0.1:9090"
+        },
+        {
+          "name": "INVOKEAI_READ_ONLY",
+          "description": "Register only model listing and queue status tools when true.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false",
+          "choices": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "INVOKEAI_UPLOAD_ROOT",
+          "description": "Allowed upload directories separated by the platform path separator; defaults to home and temporary directories.",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "cz.vitexsoftware.mcp": {
+        "author": {
+          "name": "CyberVitexus",
+          "url": "https://github.com/Vitexus"
+        },
+        "longDescription": [
+          "MCP server for InvokeAI image generation: text-to-image, img2img, upscaling, model listing and queue status."
+        ],
+        "category": "media",
+        "tags": [
+          "mcp",
+          "invokeai",
+          "stable-diffusion",
+          "image-generation"
+        ],
+        "tools": [
+          {
+            "name": "get_queue_status",
+            "description": "Get the status of the InvokeAI processing queue.",
+            "title": "Get Queue Status",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": true,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "queue_id": {
+                  "default": "default",
+                  "description": "Queue identifier",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "list_models",
+            "description": "List available AI models in InvokeAI.",
+            "title": "List Models",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": true,
+              "readOnlyHint": true
+            },
+            "inputSchema": {
+              "properties": {
+                "model_type": {
+                  "default": "main",
+                  "description": "Type of models to list",
+                  "enum": [
+                    "main",
+                    "vae",
+                    "lora",
+                    "controlnet",
+                    "embedding",
+                    "spandrel_image_to_image"
+                  ],
+                  "type": "string"
+                }
+              },
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "generate_image",
+            "description": "Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL.",
+            "title": "Generate Image",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "prompt": {
+                  "description": "The text prompt describing the image to generate",
+                  "maxLength": 10000,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "negative_prompt": {
+                  "default": "",
+                  "description": "Negative prompt (things to avoid in the image)",
+                  "maxLength": 10000,
+                  "type": "string"
+                },
+                "width": {
+                  "default": 512,
+                  "description": "Image width in pixels",
+                  "maximum": 2048,
+                  "minimum": 64,
+                  "type": "integer"
+                },
+                "height": {
+                  "default": 512,
+                  "description": "Image height in pixels",
+                  "maximum": 2048,
+                  "minimum": 64,
+                  "type": "integer"
+                },
+                "steps": {
+                  "default": 30,
+                  "description": "Number of denoising steps",
+                  "maximum": 150,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "cfg_scale": {
+                  "default": 7.5,
+                  "description": "Classifier-free guidance scale",
+                  "maximum": 20.0,
+                  "minimum": 1.0,
+                  "type": "number"
+                },
+                "scheduler": {
+                  "default": "euler",
+                  "description": "Sampling scheduler",
+                  "enum": [
+                    "euler",
+                    "euler_k",
+                    "lms",
+                    "ddim",
+                    "ddpm",
+                    "deis",
+                    "pndm",
+                    "heun",
+                    "dpm_2",
+                    "dpm_2_a",
+                    "dpmpp_2s",
+                    "dpmpp_2m",
+                    "dpmpp_2m_k",
+                    "dpmpp_sde",
+                    "dpmpp_sde_k",
+                    "unipc",
+                    "lcm"
+                  ],
+                  "type": "string"
+                },
+                "seed": {
+                  "anyOf": [
+                    {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Random seed for reproducibility (optional)"
+                },
+                "model_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Model identifier (optional, uses default if not specified)"
+                },
+                "lora_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "LoRA model identifier (optional, for fine-tuned style control)"
+                },
+                "lora_weight": {
+                  "default": 1.0,
+                  "description": "LoRA weight/strength",
+                  "maximum": 2.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                "vae_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "VAE model identifier (optional, overrides model's built-in VAE)"
+                }
+              },
+              "required": [
+                "prompt"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "img2img",
+            "description": "Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images.",
+            "title": "Image to Image",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "image_path": {
+                  "description": "Path to the source image file to transform, OR image_name from a previous generation",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "prompt": {
+                  "description": "The text prompt describing the desired transformation",
+                  "maxLength": 10000,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "negative_prompt": {
+                  "default": "",
+                  "description": "Negative prompt (things to avoid)",
+                  "maxLength": 10000,
+                  "type": "string"
+                },
+                "strength": {
+                  "default": 0.75,
+                  "description": "How much to transform the image (0.0-1.0). Higher = more changes. Typical: 0.6-0.8",
+                  "maximum": 1.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                "steps": {
+                  "default": 30,
+                  "description": "Number of denoising steps",
+                  "maximum": 150,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                "cfg_scale": {
+                  "default": 7.5,
+                  "description": "Classifier-free guidance scale",
+                  "maximum": 20.0,
+                  "minimum": 1.0,
+                  "type": "number"
+                },
+                "scheduler": {
+                  "default": "euler",
+                  "description": "Sampling scheduler",
+                  "enum": [
+                    "euler",
+                    "euler_k",
+                    "lms",
+                    "ddim",
+                    "ddpm",
+                    "deis",
+                    "pndm",
+                    "heun",
+                    "dpm_2",
+                    "dpm_2_a",
+                    "dpmpp_2s",
+                    "dpmpp_2m",
+                    "dpmpp_2m_k",
+                    "dpmpp_sde",
+                    "dpmpp_sde_k",
+                    "unipc",
+                    "lcm"
+                  ],
+                  "type": "string"
+                },
+                "seed": {
+                  "anyOf": [
+                    {
+                      "maximum": 4294967295,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Random seed for reproducibility (optional)"
+                },
+                "model_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Model identifier (optional, uses default if not specified)"
+                },
+                "lora_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "LoRA model identifier (optional, for fine-tuned style control)"
+                },
+                "lora_weight": {
+                  "default": 1.0,
+                  "description": "LoRA weight/strength",
+                  "maximum": 2.0,
+                  "minimum": 0.0,
+                  "type": "number"
+                },
+                "vae_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "VAE model identifier (optional, overrides model's built-in VAE)"
+                }
+              },
+              "required": [
+                "image_path",
+                "prompt"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "upscale_image",
+            "description": "Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image.",
+            "title": "Upscale Image",
+            "annotations": {
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true,
+              "readOnlyHint": false
+            },
+            "inputSchema": {
+              "properties": {
+                "image_path": {
+                  "description": "Path to the image file to upscale, OR image_name from a previous generation",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "model_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 256,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Upscaling model key to use (optional, uses default if not specified)"
+                }
+              },
+              "required": [
+                "image_path"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          }
+        ],
+        "uuid": "2a098b71-e4ec-441b-932a-b34212aaadba"
+      }
+    }
+  }
+}

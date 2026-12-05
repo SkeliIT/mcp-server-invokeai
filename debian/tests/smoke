@@ -1,7 +1,6 @@
 #!/bin/sh
 set -e
-mcp-server-invokeai --version
-python3 -m pytest tests/ -q
-
-# MCP-level smoke via the mcprack CLI: handshake + tools/resources/prompts list
+/usr/bin/mcp-server-invokeai --version
 mcprack server probe /usr/bin/mcp-server-invokeai --set-env INVOKEAI_READ_ONLY=true
+PYTHONPATH=/usr/lib/mcprack python3 -m mcprack.manifest validate /usr/share/mcp-server-invokeai/server.json
+PYTHONPATH=/usr/lib/mcprack python3 -m mcprack.manifest sync --check --env INVOKEAI_READ_ONLY=false /usr/share/mcp-server-invokeai/server.json -- /usr/bin/mcp-server-invokeai

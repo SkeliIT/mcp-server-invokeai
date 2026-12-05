@@ -5,7 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.2] - 2026-12-04
+
+### Changed
+- Align distribution/module/CLI names with `mcp-server-invokeai`; retain the
+  `invokeai-mcp-server` command and `invokeai_mcp_server` module for existing clients.
+- Add the canonical registry `server.json`, permanent UUID, introspected tools,
+  environment metadata and manifest validation.
+- Bound API responses to 2 MiB and tool output to 16000 characters with a
+  truncation notice; validate prompts, identifiers, seeds and upload paths.
+- Sanitize API errors and exclude prompts, paths and raw backend failures from logs.
+- Add Debian unit/manifest checks and a release Jenkins pipeline.
+- Add a combined InvokeAI/MCP SVG icon for AppStream, the icon theme and registry.
+- Cross-check API/result contracts against local InvokeAI revision `40e09b6`,
+  request bounded queue IDs and send WebP uploads with the correct MIME type.
+
+### Fixed
+- Resolve generated images from their own batch, never another user's latest image.
+- Preserve the corrected InvokeAI upload endpoint and SDXL default-model fallback.
+
+### Upstream
+- Checked 2026-12-04: upstream v1.0.1 plus main commit `2b76649` is already
+  included. No newer commits/releases or published upstream security advisories.
+
+## [1.0.1] - 2025-10-12
 
 ### Added
 - **VAE Override Support**: Added ability to override model's built-in VAE with external VAE models

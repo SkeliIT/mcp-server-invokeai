@@ -1,5 +1,7 @@
 # InvokeAI MCP Server
 
+![InvokeAI MCP Server icon](assets/com.vitexsoftware.mcp-server-invokeai.svg)
+
 A [Model Context Protocol (MCP)](https://modelcontextprotocol.io) server that integrates InvokeAI with Claude Code, enabling AI-powered image generation, transformation, and upscaling directly from your AI assistant.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -24,27 +26,41 @@ This MCP server provides a seamless bridge between Claude Code and your local In
 
 - **InvokeAI**: A running instance (v4.0+) accessible at `http://127.0.0.1:9090` (or custom URL)
 - **Claude Code**: Anthropic's Claude CLI tool installed and configured
-- **Python**: Version 3.8 or higher
+- **Python**: Version 3.10 or higher
 - **Hardware**: GPU with sufficient VRAM for your chosen models (see [Model Requirements](#model-requirements))
 
 ## Installation
 
-### Option 1: Install from PyPI (Recommended)
+### Debian / mcprack
+
+```bash
+sudo apt install mcp-server-invokeai
+# Optional catalog registration (mcprack >= 1.6.0):
+sudo apt install mcprack-mcp-server-invokeai
+mcprack server probe /usr/bin/mcp-server-invokeai --set-env INVOKEAI_READ_ONLY=true
+```
+
+The launcher, package and catalog entry are `mcp-server-invokeai`. The Python
+package is `mcp_server_invokeai`. The old `invokeai-mcp-server` command
+(a Debian compatibility symlink) and `invokeai_mcp_server` module still work.
+Both commands support `--help` and `--version`; transport is always stdio.
+
+### Option 1: Install from PyPI
 
 The easiest way to install the InvokeAI MCP server:
 
 ```bash
-pip install invokeai-mcp-server
+pip install mcp-server-invokeai
 ```
 
 Then register with Claude Code:
 
 ```bash
 # Linux/macOS/WSL
-claude mcp add --scope user invokeai python -m invokeai_mcp_server
+claude mcp add --scope user invokeai python -m mcp_server_invokeai
 
 # Windows
-claude mcp add --scope user invokeai python -m invokeai_mcp_server
+claude mcp add --scope user invokeai python -m mcp_server_invokeai
 ```
 
 ### Option 2: Install via Smithery
@@ -61,8 +77,8 @@ For development or customization:
 
 ```bash
 # Clone the repository
-git clone https://github.com/coinstax/invokeai-mcp-server.git
-cd invokeai-mcp-server
+git clone https://github.com/Vitexus/mcp-server-invokeai.git
+cd mcp-server-invokeai
 
 # Run the automated setup script
 ./setup.sh
@@ -72,24 +88,63 @@ cd invokeai-mcp-server
 
 ```bash
 # Clone the repository
-git clone https://github.com/coinstax/invokeai-mcp-server.git
-cd invokeai-mcp-server
+git clone https://github.com/Vitexus/mcp-server-invokeai.git
+cd mcp-server-invokeai
 
 # Create and activate virtual environment
 python3 -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install dependencies
-pip install -r requirements.txt
+pip install -e .
 ```
 
 ## Configuration
+
+| Variable               | Default                               | Secret | Purpose                                                                                                            |
+| ---------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------ |
+| `INVOKEAI_BASE_URL`    | `http://127.0.0.1:9090`               | No     | HTTP(S) API URL; no credentials, query or fragment. Local/private addresses are intentional for InvokeAI.          |
+| `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
+| `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
+
+No credential parameters are accepted or logged. Do not put credentials in the
+API URL. InvokeAI must run in single-user mode or behind an independently
+authenticated local gateway: this server does not implement InvokeAI multiuser
+Bearer login. Environment proxy settings are not inherited by the API client.
+
+Requests time out after 120 seconds; generation polling stops after 300 seconds.
+API responses larger than 2 MiB fail explicitly, and tool text is capped at
+16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
+50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,
+and identifiers to letters, digits, underscores, hyphens and dots.
+Existing tool names and parameter names/defaults are unchanged.
+
+`server.json` is the canonical registry/catalog metadata, installed at
+`/usr/share/mcp-server-invokeai/server.json`. `lhm.plugin.json` is retained for
+legacy consumers. The server-kind UUID is permanent across future releases.
+The combined InvokeAI/MCP SVG icon is installed into the hicolor scalable
+application icon theme and referenced by AppStream and the registry manifest.
+The InvokeAI mark is Apache-2.0; the MCP mark and composite layout are MIT.
+The marks retain their respective ownership and do not imply endorsement.
+
+### Upstream tracking
+
+Fork of [coinstax/invokeai-mcp-server](https://github.com/coinstax/invokeai-mcp-server).
+Last checked 2026-12-04: v1.0.1 plus main commit `2b76649` is already included;
+no newer upstream commits/releases or published project security advisories.
+The current FastMCP/MCP dependency floors are retained.
+The upload, model and queue contracts and saved-image result format were also
+cross-checked against the local InvokeAI source revision `40e09b6`. Queue item
+discovery requests at most 50 recent IDs; an unidentifiable output fails rather
+than returning another user's gallery image. This is a source-contract check,
+not a live GPU generation test.
 
 ### For Source Installation Only
 
 If you installed from source, register with Claude Code:
 
 **Linux/WSL/macOS:**
+
 ```bash
 claude mcp add --scope user invokeai \
   ~/invokeai-mcp-server/venv/bin/python \
@@ -97,6 +152,7 @@ claude mcp add --scope user invokeai \
 ```
 
 **Windows:**
+
 ```bash
 claude mcp add --scope user invokeai ^
   C:\path\to\invokeai-mcp-server\venv\Scripts\python.exe ^
@@ -110,6 +166,7 @@ claude mcp list
 ```
 
 Expected output:
+
 ```
 invokeai: ... - ✓ Connected
 ```
@@ -120,10 +177,24 @@ After registration, restart Claude Code or start a new conversation to access th
 
 ### Available Tools
 
+| Tool               | Annotation class | Read-only | Destructive | Idempotent | Open world |
+| ------------------ | ---------------- | --------- | ----------- | ---------- | ---------- |
+| `list_models`      | READ_ONLY        | Yes       | No          | Yes        | Yes        |
+| `get_queue_status` | READ_ONLY        | Yes       | No          | Yes        | Yes        |
+| `generate_image`   | CREATE           | No        | No          | No         | Yes        |
+| `img2img`          | CREATE           | No        | No          | No         | Yes        |
+| `upscale_image`    | CREATE           | No        | No          | No         | Yes        |
+
+Image tools enqueue jobs and create new images; they never replace or delete
+the source image. No destructive tools exist, so the companion need not force
+read-only mode by default.
+
 #### `generate_image`
+
 Generate images from text prompts with optional LoRA support.
 
 **Parameters:**
+
 - `prompt` (string, required): Description of the image to generate
 - `negative_prompt` (string, optional): Elements to avoid in the generation
 - `width` (integer, optional, default: 512): Image width (64-2048px)
@@ -138,19 +209,23 @@ Generate images from text prompts with optional LoRA support.
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
 
 **Example:**
+
 ```
 Generate a minimalist tech logo with blue and white colors, geometric shapes, flat design
 ```
 
 **Example with LoRA:**
+
 ```
 Generate a professional logo using the logomkrdsxl LoRA with prompt: "tech startup logo, modern, clean"
 ```
 
 #### `img2img`
+
 Transform existing images using text guidance with optional LoRA support.
 
 **Parameters:**
+
 - `image_path` (string, required): Path to source image or `image_name` from previous generation
 - `prompt` (string, required): Description of desired transformation
 - `negative_prompt` (string, optional): Elements to avoid
@@ -165,88 +240,78 @@ Transform existing images using text guidance with optional LoRA support.
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
 
 **Example:**
+
 ```
 Refine this logo with strength 0.6: /path/to/sketch.png
 Prompt: professional polished logo, clean lines, modern aesthetic
 ```
 
 **Example with LoRA:**
+
 ```
 Transform logo.png with logomkrdsxl LoRA at strength 0.6 to make it more professional
 ```
 
 #### `upscale_image`
+
 Enhance image resolution using AI upscaling.
 
 **Parameters:**
+
 - `image_path` (string, required): Path to image or `image_name` from previous generation
 - `model_key` (string, optional): Specific upscaling model (auto-selects if omitted)
 
 **Example:**
+
 ```
 Upscale this image to high resolution: generated_logo.png
 ```
 
 #### `list_models`
+
 List available models in your InvokeAI instance.
 
 **Parameters:**
+
 - `model_type` (string, optional, default: "main"): Model type (main, vae, lora, controlnet, embedding, spandrel_image_to_image)
 
 **Example:**
+
 ```
 List all available SDXL models
 ```
 
 #### `get_queue_status`
+
 Check InvokeAI processing queue status.
 
 **Parameters:**
+
 - `queue_id` (string, optional, default: "default"): Queue identifier
-
-## Debian / Ubuntu package
-
-```bash
-sudo apt install mcp-server-invokeai            # server, binary: /usr/bin/mcp-server-invokeai
-sudo apt install mcprack-mcp-server-invokeai    # optional: registers it in the local mcprack catalog
-```
-
-Environment variables (none are secrets):
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `INVOKEAI_BASE_URL` | `http://127.0.0.1:9090` | InvokeAI REST API |
-| `INVOKEAI_READ_ONLY` | unset | `true` registers only the read-only tools (no image creation) |
-| `INVOKEAI_UPLOAD_ROOT` | `$HOME` and the temp dir | Directories (`:`-separated) from which `img2img`/`upscale_image` may read local files |
-
-Tool annotation classes:
-
-| Tool | Class |
-|---|---|
-| `list_models`, `get_queue_status` | read-only |
-| `generate_image`, `img2img`, `upscale_image` | create (not idempotent; creates new images) |
 
 ## Model Requirements
 
 ### VRAM Requirements
 
-| Model Type | Minimum VRAM | Recommended VRAM | Notes |
-|------------|--------------|------------------|-------|
-| SD 1.5 | 4GB | 6-8GB | Faster generation, good for iteration |
-| SDXL | 8GB | 12GB+ | Higher quality, slower generation |
-| Upscaling (Spandrel) | 4GB | 6GB+ | Depends on source image resolution |
+| Model Type           | Minimum VRAM | Recommended VRAM | Notes                                 |
+| -------------------- | ------------ | ---------------- | ------------------------------------- |
+| SD 1.5               | 4GB          | 6-8GB            | Faster generation, good for iteration |
+| SDXL                 | 8GB          | 12GB+            | Higher quality, slower generation     |
+| Upscaling (Spandrel) | 4GB          | 6GB+             | Depends on source image resolution    |
 
 ### Recommended Models
 
 #### Base Models
 
 **Stable Diffusion XL (SDXL)**
+
 - Superior quality for detailed graphics and illustrations
 - Better text rendering capabilities
 - Ideal for final production assets
 - Download from: [Stability AI on HuggingFace](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0)
 
 **Stable Diffusion 1.5**
+
 - Faster generation for rapid prototyping
 - Lower VRAM requirements
 - Recommended: [Dreamshaper](https://civitai.com/models/4384/dreamshaper), [Realistic Vision](https://civitai.com/models/4201/realistic-vision)
@@ -258,6 +323,7 @@ Tool annotation classes:
 - **Flat Design LoRAs** - Modern UI/UX style illustrations
 
 Model repositories:
+
 - [Civitai](https://civitai.com/) - Community models and LoRAs
 - [HuggingFace](https://huggingface.co/) - Official Stability AI models
 
@@ -266,6 +332,7 @@ Model repositories:
 ## Workflow Examples
 
 ### Logo Design Pipeline
+
 ```
 1. Generate initial concept with LoRA (512x512, 25 steps, logomkrdsxl LoRA)
 2. Refine with img2img + LoRA (strength 0.6-0.7)
@@ -274,6 +341,7 @@ Model repositories:
 ```
 
 ### LoRA Workflow
+
 ```
 1. List available LoRAs: list_models(model_type="lora")
 2. Generate with LoRA: generate_image(prompt="...", lora_key="...", lora_weight=1.0)
@@ -282,6 +350,7 @@ Model repositories:
 ```
 
 ### Rapid Prototyping
+
 ```
 1. Generate variations (SD 1.5 for speed)
 2. Select best candidate
@@ -309,6 +378,7 @@ All workflows are automatically constructed and managed by the server based on t
 **Symptoms:** MCP server doesn't appear in Claude Code tools list
 
 **Solutions:**
+
 1. Verify InvokeAI is running: `curl http://127.0.0.1:9090/api/v1/app/version`
 2. Check server registration: `claude mcp list`
 3. Restart Claude Code or start a new conversation
@@ -316,30 +386,33 @@ All workflows are automatically constructed and managed by the server based on t
 
 ### Common Issues
 
-| Issue | Cause | Solution |
-|-------|-------|----------|
-| Connection refused | InvokeAI not running | Start InvokeAI service |
-| No models available | Models not installed | Install models via InvokeAI Model Manager |
-| Import errors | Missing dependencies | Run `pip install -r requirements.txt` |
-| Generation fails | Insufficient VRAM | Reduce image size or use SD 1.5 |
-| Upscaling fails | No Spandrel models | Install upscaling models in InvokeAI |
-| SDXL + LoRA issues | Model incompatibility | Ensure LoRA base type matches SDXL model |
-| Black images (SDXL) | Corrupt/missing VAE | Use VAE override: `vae_key: "sdxl.vae"` or `vae_key: "sdxl-vae-fp16-fix"` |
+| Issue               | Cause                 | Solution                                                                  |
+| ------------------- | --------------------- | ------------------------------------------------------------------------- |
+| Connection refused  | InvokeAI not running  | Start InvokeAI service                                                    |
+| No models available | Models not installed  | Install models via InvokeAI Model Manager                                 |
+| Import errors       | Missing dependencies  | Run `pip install -r requirements.txt`                                     |
+| Generation fails    | Insufficient VRAM     | Reduce image size or use SD 1.5                                           |
+| Upscaling fails     | No Spandrel models    | Install upscaling models in InvokeAI                                      |
+| SDXL + LoRA issues  | Model incompatibility | Ensure LoRA base type matches SDXL model                                  |
+| Black images (SDXL) | Corrupt/missing VAE   | Use VAE override: `vae_key: "sdxl.vae"` or `vae_key: "sdxl-vae-fp16-fix"` |
 
 ### Uninstalling
 
 **If installed via PyPI:**
+
 ```bash
-pip uninstall invokeai-mcp-server
+pip uninstall mcp-server-invokeai
 claude mcp remove invokeai
 ```
 
 **If installed via Smithery:**
+
 ```bash
 smithery uninstall invokeai --client claude
 ```
 
 **If installed from source:**
+
 ```bash
 claude mcp remove invokeai
 ```
@@ -349,17 +422,29 @@ claude mcp remove invokeai
 ### Testing
 
 Test the server directly:
+
 ```bash
-python3 invokeai_mcp_server.py
+python3 -m mcp_server_invokeai
 ```
 
 The server will start in stdio mode, waiting for MCP protocol messages.
 
+Validate without a live InvokeAI backend:
+
+```bash
+python3 -m pytest tests/ -q
+PYTHONPATH=/usr/lib/mcprack python3 -m mcprack.manifest validate server.json
+PYTHONPATH=/usr/lib/mcprack python3 -m mcprack.manifest sync --check --env INVOKEAI_READ_ONLY=false server.json -- python3 -m mcp_server_invokeai
+dpkg-buildpackage -us -uc -b
+```
+
 ### Project Structure
 
 ```
-invokeai-mcp-server/
-├── invokeai_mcp_server.py    # Main server implementation
+mcp-server-invokeai/
+├── mcp_server_invokeai/      # Server implementation and CLI
+├── invokeai_mcp_server.py    # Compatibility module
+├── server.json              # Canonical registry/catalog metadata
 ├── requirements.txt           # Python dependencies
 ├── setup.sh                   # Automated setup script
 ├── README.md                  # Documentation
@@ -382,7 +467,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## Links
 
-- **Repository**: https://github.com/coinstax/invokeai-mcp-server
+- **Repository**: https://github.com/Vitexus/mcp-server-invokeai
 - **InvokeAI**: https://github.com/invoke-ai/InvokeAI
 - **Model Context Protocol**: https://modelcontextprotocol.io
-- **Issues**: https://github.com/coinstax/invokeai-mcp-server/issues
+- **Issues**: https://github.com/Vitexus/mcp-server-invokeai/issues

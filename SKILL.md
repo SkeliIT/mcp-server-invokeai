@@ -19,3 +19,8 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 - Generation can take minutes; start with small sizes/steps (512px, 20-30 steps) when iterating.
 - Local file paths must be inside `$HOME`, the temp dir or `INVOKEAI_UPLOAD_ROOT`, and be png/jpg/webp.
 - With `INVOKEAI_READ_ONLY=true` only `list_models` and `get_queue_status` exist.
+- Image tools are CREATE operations: each call enqueues a job and saves a new image,
+  without replacing the original. Listing/status tools are READ_ONLY.
+- Use `mcp-server-invokeai` or `python -m mcp_server_invokeai` over stdio.
+- If output is truncated, narrow the request. Do not retry generation blindly:
+  a timeout or missing output can still leave a job/image in InvokeAI.
