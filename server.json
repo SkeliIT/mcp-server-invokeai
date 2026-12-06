@@ -65,6 +65,12 @@
           "MCP server for InvokeAI image generation: text-to-image, img2img, upscaling, model listing and queue status."
         ],
         "category": "media",
+        "topics": [
+          "image-generation",
+          "generative-ai",
+          "stable-diffusion",
+          "image-upscaling"
+        ],
         "tags": [
           "mcp",
           "invokeai",
