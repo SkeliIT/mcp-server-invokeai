@@ -277,3 +277,14 @@ def test_upload_endpoint_and_default_sdxl_model(monkeypatch, tmp_path):
             assert await mod.default_model_key() == "sdxl-key"
 
     asyncio.run(run())
+
+
+def test_timeout_env_parsing():
+    from mcp_server_invokeai.server import _positive_seconds
+
+    assert _positive_seconds("X", None, 300.0) == 300.0
+    assert _positive_seconds("X", "", 300.0) == 300.0
+    assert _positive_seconds("X", "1800", 300.0) == 1800.0
+    assert _positive_seconds("X", " 12.5 ", 300.0) == 12.5
+    for bad in ("0", "-5", "abc", "nan", "inf", "86401"):
+        assert _positive_seconds("X", bad, 300.0) == 300.0

@@ -24,3 +24,4 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 - Use `mcp-server-invokeai` or `python -m mcp_server_invokeai` over stdio.
 - If output is truncated, narrow the request. Do not retry generation blindly:
   a timeout or missing output can still leave a job/image in InvokeAI.
+  Slow GPU: raise `INVOKEAI_GENERATION_TIMEOUT` (and the client tool-call timeout).

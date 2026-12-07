@@ -111,13 +111,19 @@ pip install -e .
 | `INVOKEAI_BASE_URL`    | `http://127.0.0.1:9090`               | No     | HTTP(S) API URL; no credentials, query or fragment. Local/private addresses are intentional for InvokeAI.          |
 | `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
+| `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |
+| `INVOKEAI_GENERATION_TIMEOUT` | `300`                          | No     | Seconds to wait for a queued generation/upscale to finish. Raise it when InvokeAI runs on a slow GPU.              |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. InvokeAI must run in single-user mode or behind an independently
 authenticated local gateway: this server does not implement InvokeAI multiuser
 Bearer login. Environment proxy settings are not inherited by the API client.
 
-Requests time out after 120 seconds; generation polling stops after 300 seconds.
+Requests time out after `INVOKEAI_REQUEST_TIMEOUT` (default 120) seconds; generation
+polling stops after `INVOKEAI_GENERATION_TIMEOUT` (default 300) seconds. Invalid values
+are logged and replaced by the default. On a slow GPU also raise the MCP client's own
+tool-call timeout (e.g. `MCP_TOOL_TIMEOUT` in milliseconds for Claude Code, or the
+server's *Request timeout* in mcprack), otherwise the client gives up first.
 API responses larger than 2 MiB fail explicitly, and tool text is capped at
 16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
 50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,

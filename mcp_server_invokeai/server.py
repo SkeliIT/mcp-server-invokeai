@@ -27,6 +27,30 @@ logger = logging.getLogger("invokeai-mcp")
 # InvokeAI API configuration
 INVOKEAI_BASE_URL = os.environ.get("INVOKEAI_BASE_URL", "http://127.0.0.1:9090")
 READ_ONLY = os.environ.get("INVOKEAI_READ_ONLY", "").lower() in ("1", "true", "yes")
+
+
+def _positive_seconds(name: str, raw: str | None, default: float) -> float:
+    """Parse a positive timeout in seconds (max 24 h) read from the environment."""
+    raw = (raw or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not (0 < value <= 86400):
+        logger.warning("%s must be a number of seconds between 0 and 86400; using %g", name, default)
+        return default
+    return value
+
+
+# Slow GPUs need longer: one HTTP call to the API, and waiting for a whole generation.
+REQUEST_TIMEOUT = _positive_seconds(
+    "INVOKEAI_REQUEST_TIMEOUT", os.environ.get("INVOKEAI_REQUEST_TIMEOUT"), 120.0,
+)
+GENERATION_TIMEOUT = _positive_seconds(
+    "INVOKEAI_GENERATION_TIMEOUT", os.environ.get("INVOKEAI_GENERATION_TIMEOUT"), 300.0,
+)
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -57,7 +81,7 @@ def get_client() -> httpx.AsyncClient:
         ):
             raise ToolError("INVOKEAI_BASE_URL must be an HTTP(S) URL without credentials, query or fragment.")
         http_client = httpx.AsyncClient(
-            base_url=INVOKEAI_BASE_URL, timeout=120.0, trust_env=False,
+            base_url=INVOKEAI_BASE_URL, timeout=REQUEST_TIMEOUT, trust_env=False,
         )
     return http_client
 
@@ -168,14 +192,19 @@ async def _batch_output_image(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -
     return None
 
 
-async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: int = 300) -> dict:
+async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
     """Wait for a batch to complete and return the most recent image."""
+    if timeout is None:
+        timeout = GENERATION_TIMEOUT
     start_time = asyncio.get_event_loop().time()
 
     while True:
         # Check if we've exceeded timeout
         if asyncio.get_event_loop().time() - start_time > timeout:
-            raise ToolError(f"Image generation timed out after {timeout} seconds; check the InvokeAI queue.")
+            raise ToolError(
+                f"Image generation timed out after {timeout:g} seconds; check the InvokeAI queue "
+                "or raise INVOKEAI_GENERATION_TIMEOUT."
+            )
 
         # Get batch status
         response = await _request("GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status")

@@ -5,6 +5,8 @@ mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
   * Validate inputs, bound responses and redact backend transport errors.
   * Preserve batch-specific output lookup, upload API fix and SDXL defaults.
   * Add manifest/unit autopkgtests and release Jenkins pipeline.
+  * Make API request and generation timeouts configurable via
+    INVOKEAI_REQUEST_TIMEOUT and INVOKEAI_GENERATION_TIMEOUT.
   * Install combined InvokeAI/MCP SVG icon for AppStream and registry metadata.
   * Upstream checked 2026-12-04: v1.0.1 plus main 2b76649 already included;
     no newer commits, releases or published upstream security advisories.

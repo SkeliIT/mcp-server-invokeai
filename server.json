@@ -50,6 +50,20 @@
           "description": "Allowed upload directories separated by the platform path separator; defaults to home and temporary directories.",
           "isRequired": false,
           "isSecret": false
+        },
+        {
+          "name": "INVOKEAI_REQUEST_TIMEOUT",
+          "description": "Timeout in seconds for one InvokeAI API request (0 < value <= 86400).",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "120"
+        },
+        {
+          "name": "INVOKEAI_GENERATION_TIMEOUT",
+          "description": "Seconds to wait for a queued generation to finish; raise it for slow GPUs (0 < value <= 86400).",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "300"
         }
       ]
     }

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `INVOKEAI_REQUEST_TIMEOUT` and `INVOKEAI_GENERATION_TIMEOUT` environment
+  variables make the API request (120 s) and generation wait (300 s) timeouts
+  configurable for slow GPUs.
+
 ### Fixed
 - Isolate the Debian smoke probe with a random MCprack secret key and an
   in-memory database, without loading or changing production configuration.
