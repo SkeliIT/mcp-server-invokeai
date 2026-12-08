@@ -10,6 +10,8 @@ mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
   * Install combined InvokeAI/MCP SVG icon for AppStream and registry metadata.
   * Upstream checked 2026-12-04: v1.0.1 plus main 2b76649 already included;
     no newer commits, releases or published upstream security advisories.
+  * Report slow generations as pending and add get_generation_result so
+    jobs longer than the proxy timeout no longer end in HTTP 502.
 
  -- Vítězslav Dvořák <info@vitexsoftware.cz>  Fri, 04 Dec 2026 23:39:17 +0100
 

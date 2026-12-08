@@ -44,12 +44,15 @@ def _positive_seconds(name: str, raw: str | None, default: float) -> float:
     return value
 
 
-# Slow GPUs need longer: one HTTP call to the API, and waiting for a whole generation.
+# One HTTP call to the API, and waiting for a whole generation. Keep the generation
+# wait ~60 s below the MCP client/proxy request timeout (e.g. mcprack request_timeout
+# and the reverse proxy's timeout): a job that outlasts the wait is reported as pending
+# and fetched with get_generation_result instead of failing with a gateway error.
 REQUEST_TIMEOUT = _positive_seconds(
     "INVOKEAI_REQUEST_TIMEOUT", os.environ.get("INVOKEAI_REQUEST_TIMEOUT"), 120.0,
 )
 GENERATION_TIMEOUT = _positive_seconds(
-    "INVOKEAI_GENERATION_TIMEOUT", os.environ.get("INVOKEAI_GENERATION_TIMEOUT"), 300.0,
+    "INVOKEAI_GENERATION_TIMEOUT", os.environ.get("INVOKEAI_GENERATION_TIMEOUT"), 240.0,
 )
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -192,20 +195,47 @@ async def _batch_output_image(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -
     return None
 
 
+class GenerationPending(Exception):
+    """The batch is still running in InvokeAI when the wait budget ran out."""
+
+    def __init__(self, batch_id: str, elapsed: float, status: dict | None = None):
+        super().__init__(f"Batch {batch_id} still running after {elapsed:g} s")
+        self.batch_id = batch_id
+        self.elapsed = elapsed
+        self.status = status or {}
+
+
+def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
+    """A non-error answer telling the caller how to collect a still-running job."""
+    progress = ""
+    if exc.status.get("total"):
+        progress = (
+            f" Progress: {exc.status.get('completed', 0)}/{exc.status['total']} done, "
+            f"{exc.status.get('in_progress', 0)} running, {exc.status.get('pending', 0)} queued."
+        )
+    return [TextContent(
+        type="text",
+        text=(
+            f"The image is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
+            f"Batch ID: {exc.batch_id}\n\n"
+            f"Call get_generation_result with batch_id=\"{exc.batch_id}\" to wait for and fetch the image. "
+            "Do not start a new generation."
+        ),
+    )]
+
+
 async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
-    """Wait for a batch to complete and return the most recent image."""
+    """Wait for a batch to complete and return its output image.
+
+    Raises GenerationPending (not an error) when the wait budget is used up while the
+    batch is still queued or running; the batch itself keeps running in InvokeAI.
+    """
     if timeout is None:
         timeout = GENERATION_TIMEOUT
-    start_time = asyncio.get_event_loop().time()
+    loop = asyncio.get_running_loop()
+    start_time = loop.time()
 
     while True:
-        # Check if we've exceeded timeout
-        if asyncio.get_event_loop().time() - start_time > timeout:
-            raise ToolError(
-                f"Image generation timed out after {timeout:g} seconds; check the InvokeAI queue "
-                "or raise INVOKEAI_GENERATION_TIMEOUT."
-            )
-
         # Get batch status
         response = await _request("GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status")
         response.raise_for_status()
@@ -232,6 +262,11 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
                     "result": {"outputs": {"save_image": {"type": "image_output", "image": {"image_name": image_name}}}},
                 }
             raise ToolError("The batch completed without an identifiable output image; inspect the InvokeAI queue item.")
+
+        # Out of budget: the job is still running, so say so instead of failing.
+        elapsed = loop.time() - start_time
+        if elapsed + 1 > timeout:
+            raise GenerationPending(batch_id, round(elapsed), status_data)
 
         # Wait before checking again
         await asyncio.sleep(1)
@@ -996,6 +1031,41 @@ async def list_models_tool(
     return _bounded_output(f"Available {model_type} models:\n\n" + "\n".join(lines))
 
 
+@mcp.tool(
+    name="get_generation_result",
+    title="Get Generation Result",
+    description=(
+        "Wait for and fetch the image of a generation that generate_image, img2img or upscale_image "
+        "reported as still running. Pass the batch_id they returned; repeat the call while it is still pending."
+    ),
+    annotations=READ_ONLY_ANNOTATIONS,
+)
+async def get_generation_result(
+    batch_id: Annotated[str, Field(description="Batch ID returned by a generation that was still running", min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN)],
+    wait_seconds: Annotated[int, Field(description="Seconds to wait for the job to finish (0 = just check)", ge=0, le=300)] = 120,
+) -> list[TextContent | ImageContent]:
+    # Only the 50 newest queue items are searched for the output image, so fetch results soon after completion.
+    try:
+        completed = await wait_for_completion(batch_id, timeout=wait_seconds)
+    except GenerationPending as pending:
+        return _pending_result(pending)
+    for output in completed.get("result", {}).get("outputs", {}).values():
+        if output.get("type") == "image_output":
+            image_name = output["image"]["image_name"]
+            image_url = await get_image_url(image_name)
+            return [
+                TextContent(
+                    type="text",
+                    text=_bounded_output(
+                        f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\n"
+                        f"Image URL: {image_url}\n\nYou can view the image at: {_view_url(image_name)}"
+                    ),
+                ),
+                await _image_content(image_name),
+            ]
+    raise ToolError("InvokeAI completed the batch without an output image; inspect the queue item.")
+
+
 async def generate_image(
     prompt: Annotated[str, Field(description="The text prompt describing the image to generate", min_length=1, max_length=10000)],
     negative_prompt: Annotated[str, Field(description="Negative prompt (things to avoid in the image)", max_length=10000)] = "",
@@ -1017,7 +1087,10 @@ async def generate_image(
         width=width, height=height, steps=steps, cfg_scale=cfg_scale,
         scheduler=scheduler, seed=seed,
     )
-    batch_id, image_name = await _run_graph(graph)
+    try:
+        batch_id, image_name = await _run_graph(graph)
+    except GenerationPending as pending:
+        return _pending_result(pending)
     if image_name is None:
         raise ToolError("Image generation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(image_name)
@@ -1055,7 +1128,10 @@ async def img2img(
         lora_weight=lora_weight, vae_key=vae_key, steps=steps,
         cfg_scale=cfg_scale, scheduler=scheduler, seed=seed,
     )
-    batch_id, result_name = await _run_graph(graph)
+    try:
+        batch_id, result_name = await _run_graph(graph)
+    except GenerationPending as pending:
+        return _pending_result(pending)
     if result_name is None:
         raise ToolError("Image transformation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(result_name)
@@ -1077,7 +1153,10 @@ async def upscale_image_tool(
 ) -> list[TextContent | ImageContent]:
     logger.info("Upscaling an image")
     image_name = await _resolve_image(image_path)
-    upscaled = await upscale_image(image_name, model_key)
+    try:
+        upscaled = await upscale_image(image_name, model_key)
+    except GenerationPending as pending:
+        return _pending_result(pending)
     image_url = await get_image_url(upscaled)
     return [
         TextContent(

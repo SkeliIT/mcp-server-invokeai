@@ -112,7 +112,7 @@ pip install -e .
 | `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
 | `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |
-| `INVOKEAI_GENERATION_TIMEOUT` | `300`                          | No     | Seconds to wait for a queued generation/upscale to finish. Raise it when InvokeAI runs on a slow GPU.              |
+| `INVOKEAI_GENERATION_TIMEOUT` | `240`                          | No     | Seconds to wait for a queued generation/upscale before reporting it as still running (see `get_generation_result`). |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. InvokeAI must run in single-user mode or behind an independently
@@ -120,10 +120,14 @@ authenticated local gateway: this server does not implement InvokeAI multiuser
 Bearer login. Environment proxy settings are not inherited by the API client.
 
 Requests time out after `INVOKEAI_REQUEST_TIMEOUT` (default 120) seconds; generation
-polling stops after `INVOKEAI_GENERATION_TIMEOUT` (default 300) seconds. Invalid values
-are logged and replaced by the default. On a slow GPU also raise the MCP client's own
-tool-call timeout (e.g. `MCP_TOOL_TIMEOUT` in milliseconds for Claude Code, or the
-server's *Request timeout* in mcprack), otherwise the client gives up first.
+polling stops after `INVOKEAI_GENERATION_TIMEOUT` (default 240) seconds. A job that
+is still running then is **not** an error: the tool returns its `batch_id` and the
+caller fetches the image with `get_generation_result`. Keep
+`INVOKEAI_GENERATION_TIMEOUT` about 60 s below the MCP client/proxy request timeout
+(e.g. `MCP_TOOL_TIMEOUT` for Claude Code, the server's *Request timeout* in mcprack
+and the reverse proxy's `ProxyTimeout`), otherwise the gateway answers `HTTP 502`
+before the server can report the pending job. Invalid values are logged and
+replaced by the default.
 API responses larger than 2 MiB fail explicitly, and tool text is capped at
 16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
 50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,
@@ -192,6 +196,7 @@ After registration, restart Claude Code or start a new conversation to access th
 | ------------------ | ---------------- | --------- | ----------- | ---------- | ---------- |
 | `list_models`      | READ_ONLY        | Yes       | No          | Yes        | Yes        |
 | `get_queue_status` | READ_ONLY        | Yes       | No          | Yes        | Yes        |
+| `get_generation_result` | READ_ONLY   | Yes       | No          | Yes        | Yes        |
 | `generate_image`   | CREATE           | No        | No          | No         | Yes        |
 | `img2img`          | CREATE           | No        | No          | No         | Yes        |
 | `upscale_image`    | CREATE           | No        | No          | No         | Yes        |
@@ -299,6 +304,17 @@ Check InvokeAI processing queue status.
 **Parameters:**
 
 - `queue_id` (string, optional, default: "default"): Queue identifier
+
+#### `get_generation_result`
+
+Wait for and fetch the image of a generation that `generate_image`, `img2img` or
+`upscale_image` reported as still running. Returns the image when finished, or the
+current progress while it is still pending (call again).
+
+**Parameters:**
+
+- `batch_id` (string, required): Batch ID returned by the pending generation
+- `wait_seconds` (integer, optional, default: 120, 0-300): Seconds to wait; `0` only checks
 
 ## Model Requirements
 

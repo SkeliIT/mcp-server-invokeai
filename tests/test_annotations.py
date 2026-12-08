@@ -33,6 +33,7 @@ def test_every_tool_has_title_and_annotations(monkeypatch):
     tools = _tools(monkeypatch)
     assert {t.name for t in tools} == {
         "generate_image", "img2img", "upscale_image", "list_models", "get_queue_status",
+        "get_generation_result",
     }
     for t in tools:
         assert t.title and t.title != t.name
@@ -77,7 +78,7 @@ def test_generate_image_returns_standard_mcp_image_content(monkeypatch):
 
 def test_read_only_mode_registers_only_read_tools(monkeypatch):
     tools = _tools(monkeypatch, read_only=True)
-    assert {t.name for t in tools} == {"list_models", "get_queue_status"}
+    assert {t.name for t in tools} == {"list_models", "get_queue_status", "get_generation_result"}
     assert all(t.annotations.read_only_hint for t in tools)
 
 
@@ -251,6 +252,79 @@ def test_completed_batch_never_returns_another_users_image(monkeypatch):
                 await mod.wait_for_completion("our-batch")
 
     asyncio.run(run())
+
+
+def _status_client(monkeypatch, mod, status):
+    def handler(request):
+        if request.url.path.endswith("/status"):
+            return httpx.Response(200, json=status)
+        pytest.fail(f"Unexpected request: {request.url.path}")
+
+    return httpx.AsyncClient(base_url="http://invokeai.invalid", transport=httpx.MockTransport(handler))
+
+
+def test_slow_generation_is_reported_pending_not_failed(monkeypatch):
+    _tools(monkeypatch)
+    mod = sys.modules["invokeai_mcp_server"]
+    monkeypatch.setattr(mod, "GENERATION_TIMEOUT", 0.0)
+    status = {"total": 1, "completed": 0, "pending": 0, "in_progress": 1}
+
+    async def fake_graph(**kwargs):
+        return {}
+
+    async def fake_enqueue(graph, queue_id="default"):
+        return {"batch": {"batch_id": "slow-batch"}}
+
+    monkeypatch.setattr(mod, "create_text2img_graph", fake_graph)
+    monkeypatch.setattr(mod, "enqueue_graph", fake_enqueue)
+
+    async def run():
+        async with _status_client(monkeypatch, mod, status) as client:
+            monkeypatch.setattr(mod, "http_client", client)
+            result = await mod.mcp.call_tool("generate_image", {"prompt": "egg"})
+            text = result.content[0].text
+            assert "slow-batch" in text and "get_generation_result" in text
+            assert [c.type for c in result.content] == ["text"]
+
+    asyncio.run(run())
+
+
+def test_get_generation_result_pending_and_failed(monkeypatch):
+    _tools(monkeypatch)
+    mod = sys.modules["invokeai_mcp_server"]
+    from fastmcp.exceptions import ToolError
+
+    async def run():
+        async with _status_client(monkeypatch, mod, {"total": 1, "completed": 0, "in_progress": 1}) as client:
+            monkeypatch.setattr(mod, "http_client", client)
+            result = await mod.get_generation_result("b1", wait_seconds=0)
+            assert "b1" in result[0].text and "still being generated" in result[0].text
+        async with _status_client(monkeypatch, mod, {"total": 1, "failed": 1}) as client:
+            monkeypatch.setattr(mod, "http_client", client)
+            with pytest.raises(ToolError, match="failed"):
+                await mod.get_generation_result("b1", wait_seconds=0)
+
+    asyncio.run(run())
+
+
+def test_get_generation_result_returns_image(monkeypatch):
+    _tools(monkeypatch)
+    mod = sys.modules["invokeai_mcp_server"]
+
+    async def fake_wait(batch_id, queue_id="default", timeout=None):
+        return {"result": {"outputs": {"save_image": {"type": "image_output", "image": {"image_name": "done.png"}}}}}
+
+    async def fake_url(name):
+        return "http://invoke.test/done.png"
+
+    async def fake_content(name):
+        return ImageContent(data="aGVsbG8=", mimeType="image/png")
+
+    monkeypatch.setattr(mod, "wait_for_completion", fake_wait)
+    monkeypatch.setattr(mod, "get_image_url", fake_url)
+    monkeypatch.setattr(mod, "_image_content", fake_content)
+    result = asyncio.run(mod.get_generation_result("b1", wait_seconds=0))
+    assert [c.type for c in result] == ["text", "image"]
 
 
 def test_upload_endpoint_and_default_sdxl_model(monkeypatch, tmp_path):

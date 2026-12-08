@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `get_generation_result` tool; generations still running when
+  `INVOKEAI_GENERATION_TIMEOUT` (default now 240 s) expires return their
+  `batch_id` as a non-error result instead of failing, so slow jobs no longer
+  end in a gateway `HTTP 502` while the image is created anyway.
 - `INVOKEAI_REQUEST_TIMEOUT` and `INVOKEAI_GENERATION_TIMEOUT` environment
   variables make the API request (120 s) and generation wait (300 s) timeouts
   configurable for slow GPUs.

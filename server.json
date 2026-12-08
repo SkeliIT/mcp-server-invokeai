@@ -60,10 +60,10 @@
         },
         {
           "name": "INVOKEAI_GENERATION_TIMEOUT",
-          "description": "Seconds to wait for a queued generation to finish; raise it for slow GPUs (0 < value <= 86400).",
+          "description": "Seconds to wait for a queued generation to finish before reporting it as still running (fetch it with get_generation_result); keep it ~60 s below the client/proxy request timeout (0 < value <= 86400).",
           "isRequired": false,
           "isSecret": false,
-          "default": "300"
+          "default": "240"
         }
       ]
     }
@@ -115,6 +115,40 @@
               },
               "type": "object",
               "additionalProperties": false
+            }
+          },
+          {
+            "name": "get_generation_result",
+            "description": "Wait for and fetch the image of a generation that generate_image, img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending.",
+            "title": "Get Generation Result",
+            "annotations": {
+              "readOnlyHint": true,
+              "destructiveHint": false,
+              "idempotentHint": true,
+              "openWorldHint": true
+            },
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "batch_id": {
+                  "description": "Batch ID returned by a generation that was still running",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                  "type": "string"
+                },
+                "wait_seconds": {
+                  "default": 120,
+                  "description": "Seconds to wait for the job to finish (0 = just check)",
+                  "maximum": 300,
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "batch_id"
+              ],
+              "type": "object"
             }
           },
           {
