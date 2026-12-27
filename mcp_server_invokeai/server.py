@@ -34,6 +34,7 @@ from mcp.types import (
 from pydantic import Field
 
 from mcp_server_invokeai import media
+from mcp_server_invokeai.share import ShareStore
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -419,6 +420,36 @@ def _resource_limit(uri: str) -> int:
     return min(MAX_INLINE_BYTES, room // 4 * 3)
 
 
+SHARES = ShareStore(
+    os.environ.get("INVOKEAI_SHARE_DIR", "").strip(),
+    os.environ.get("INVOKEAI_SHARE_URL", "").strip(),
+    os.environ.get("INVOKEAI_SHARE_TTL_HOURS", ""),
+    os.environ.get("INVOKEAI_SHARE_MAX_BYTES", ""),
+)
+
+
+async def _share_note(video_name: str) -> Optional[str]:
+    """Publish the full video for a browser download. Never fails the tool call."""
+    if not SHARES.enabled or not SHARES.valid_name(video_name):
+        return None
+    try:
+        SHARES.cleanup()
+        link = SHARES.find(video_name)
+        if link is None:
+            async with get_client().stream("GET", _file_path("videos", video_name)) as response:
+                response.raise_for_status()
+                link = await SHARES.publish(video_name, response.aiter_bytes())
+    except (OSError, ValueError, ToolError, httpx.HTTPError) as exc:
+        # the message of an OSError holds the path with the link's code
+        logger.warning("Cannot create a download link: %s", type(exc).__name__)
+        return "A download link could not be created."
+    url, expires = link
+    return (
+        "Download link for the full-quality video (give it to the user; works from anywhere "
+        f"without sign-in for anyone who has it, until {expires:%Y-%m-%d %H:%M} UTC): {url}"
+    )
+
+
 async def _video_result(batch_id: str, output: dict, include_media: str, head: Optional[str] = None) -> list:
     first = [TextContent(type="text", text=head)] if head else []
     video_name = output["video"]["video_name"]
@@ -428,6 +459,9 @@ async def _video_result(batch_id: str, output: dict, include_media: str, head: O
         f"Size: {output.get('width')}x{output.get('height')}, {output.get('num_frames')} frames\n\n"
         f"Video URL (internal network only, needs an InvokeAI sign-in): {video_url}"
     )
+    share = await _share_note(video_name)
+    if share:
+        text = f"{text}\n\n{share}"
     if include_media == "none":
         return [*first, TextContent(type="text", text=_bounded_output(text))]
 

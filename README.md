@@ -119,6 +119,10 @@ pip install -e .
 | `INVOKEAI_MAX_WAIT_SECONDS` | `25`                          | No     | Longest time one tool call waits for a job; longer `wait_seconds` and `INVOKEAI_GENERATION_TIMEOUT` are shortened to it. |
 | `INVOKEAI_MAX_INLINE_BYTES` | `524288`                      | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
 | `INVOKEAI_MAX_RESPONSE_BYTES` | `983040`                    | No     | Largest whole tool or `resources/read` response, at least `262144`. See "Size limits". |
+| `INVOKEAI_SHARE_DIR` | — | No | Directory for temporary download copies of finished videos, published by your web server; empty switches download links off. See "Download links". |
+| `INVOKEAI_SHARE_URL` | — | No | Public http(s) URL under which INVOKEAI_SHARE_DIR is served; required together with it. |
+| `INVOKEAI_SHARE_TTL_HOURS` | `24` | No | Hours a download link stays valid; expired copies are removed. |
+| `INVOKEAI_SHARE_MAX_BYTES` | `536870912` | No | Largest file in bytes copied for a download link. |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
@@ -400,6 +404,39 @@ text into the model's context.
 **mcprack.** Resources work through the address of the single server. The
 aggregated endpoint renames resource URIs, so a `resource_link` from a tool
 may not resolve there.
+
+### Download links
+
+An embedded file is limited to about half a megabyte and not every client can
+save it. With `INVOKEAI_SHARE_DIR` and `INVOKEAI_SHARE_URL` set, a finished video
+is also copied to `<dir>/<random code>/<video name>` and the answer of
+`generate_video` / `get_generation_result` contains
+`<url>/<random code>/<video name>`: the original file, downloadable in a browser
+from anywhere.
+
+**Anyone who has the link can download the file, without signing in,** until it
+expires (`INVOKEAI_SHARE_TTL_HOURS`, 24). The server removes expired copies when
+it next creates a link; run a timer too if they must disappear on time.
+
+The server does not serve HTTP itself. The files are world-readable so that the
+web server can read them; restrict the directory above them, for example:
+
+```bash
+install -d -o mcprack -g www-data -m 0710 /var/lib/invokeai-share
+```
+
+```apache
+ProxyPass /invokeai-files/ !   # before any "ProxyPass /"
+Alias /invokeai-files/ /var/lib/invokeai-share/
+<Directory /var/lib/invokeai-share>
+    Options None
+    AllowOverride None
+    Require all granted
+    Header set Content-Disposition attachment
+</Directory>
+```
+
+Under systemd with `ProtectSystem=strict` add the directory to `ReadWritePaths=`.
 
 ## Kompatibilita výstupů
 

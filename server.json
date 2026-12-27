@@ -108,6 +108,32 @@
           "isRequired": false,
           "isSecret": false,
           "default": "983040"
+        },
+        {
+          "name": "INVOKEAI_SHARE_DIR",
+          "description": "Directory for temporary download copies of finished videos, published by your web server; empty switches download links off. See \"Download links\".",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "INVOKEAI_SHARE_URL",
+          "description": "Public http(s) URL under which INVOKEAI_SHARE_DIR is served; required together with it.",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "INVOKEAI_SHARE_TTL_HOURS",
+          "description": "Hours a download link stays valid; expired copies are removed.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "24"
+        },
+        {
+          "name": "INVOKEAI_SHARE_MAX_BYTES",
+          "description": "Largest file in bytes copied for a download link.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "536870912"
         }
       ]
     }
