@@ -401,6 +401,21 @@ text into the model's context.
 aggregated endpoint renames resource URIs, so a `resource_link` from a tool
 may not resolve there.
 
+## Kompatibilita výstupů
+
+A published output schema is never removed or narrowed. Clients keep `tools/list`
+for the whole connection and the mcprack relay sends no `list_changed`, so after an
+upgrade they still validate answers against the old schema. A tool that once had
+a schema and answers without matching `structuredContent` fails in the client,
+even though the job was queued — and an agent then queues it again.
+
+`generate_video`, `generate_image`, `img2img`, `upscale_image`, `get_queue_status`
+and `list_models` therefore always answer with `structuredContent`
+`{"result": "<the text of the answer>"}` next to the content blocks. Media are only
+in the content blocks. `get_generation_result` never had a schema and has none.
+New fields may only be optional. `tests/data/published_output_schemas.json` holds
+what releases published; add to it, never change an entry.
+
 ## Model Requirements
 
 ### VRAM Requirements

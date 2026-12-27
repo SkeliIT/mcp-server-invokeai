@@ -6,6 +6,8 @@ Provides tools for image generation using a local InvokeAI instance.
 
 import asyncio
 import base64
+import functools
+import inspect
 import io
 import ipaddress
 import json
@@ -24,6 +26,7 @@ from PIL import Image
 from fastmcp import FastMCP
 from fastmcp.exceptions import ResourceError, ToolError
 from fastmcp.resources import ResourceContent, ResourceResult
+from fastmcp.tools import ToolResult
 from fastmcp.server.dependencies import get_context
 from mcp.types import (
     BlobResourceContents, EmbeddedResource, ImageContent, ResourceLink, TextContent, ToolAnnotations,
@@ -399,9 +402,13 @@ async def _video_size(video_name: str) -> Optional[int]:
     return size if isinstance(size, int) else None
 
 
-def _response_bytes(content: list) -> int:
-    """Size of a tool response with these blocks, as serialized for the client."""
-    return ENVELOPE_BYTES + sum(
+def _response_bytes(content: list, structured: bool = False) -> int:
+    """Size of a tool response with these blocks, as serialized for the client.
+
+    structured: the text is repeated in structuredContent (see _published_tool).
+    """
+    copy = len(json.dumps(_result_text(content), ensure_ascii=False).encode()) if structured else 0
+    return ENVELOPE_BYTES + copy + sum(
         len(block.model_dump_json(by_alias=True, exclude_none=True).encode()) + 1 for block in content
     )
 
@@ -472,13 +479,13 @@ async def _video_result(batch_id: str, output: dict, include_media: str, head: O
         uri=uri, mimeType="video/mp4", blob=base64.b64encode(video).decode("ascii"),
     ))
     content = answer([note], preview, embedded)
-    if _response_bytes(content) <= MAX_TOOL_RESPONSE_BYTES:
+    if _response_bytes(content, structured=bool(head)) <= MAX_TOOL_RESPONSE_BYTES:
         return content
     # The video is what was asked for, so the picture gives way first.
     content = answer(
         [note if preview is None else "The preview picture was left out so that the video fits."], embedded,
     )
-    if _response_bytes(content) <= MAX_TOOL_RESPONSE_BYTES:
+    if _response_bytes(content, structured=bool(head)) <= MAX_TOOL_RESPONSE_BYTES:
         return content
     fate = " Read the linked resource instead." if len(video) <= _resource_limit(uri) else ""
     return answer([note, (
@@ -1716,7 +1723,44 @@ async def _existing_video(batch_id: str, include_media: str = "preview") -> str 
     return head + f"It has completed: call get_generation_result with batch_id=\"{batch_id}\" for the result."
 
 
-@mcp.tool(
+# Published output schema of every tool that ever had one. Clients keep tools/list for a whole
+# connection (and mcprack's relay sends no list_changed), so it must never be removed or
+# narrowed: add only optional properties. Written out so that no change of a return type can
+# alter it. Frozen copies of the old ones are in tests/data/published_output_schemas.json.
+OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {"result": {"type": "string"}},
+    "required": ["result"],
+    "x-fastmcp-wrap-result": True,
+}
+
+
+def _result_text(content: list) -> str:
+    """structuredContent's "result": the text of the answer, never its media."""
+    return "\n\n".join(block.text for block in content if isinstance(block, TextContent))
+
+
+def _published_tool(**options):
+    """Register a tool that always answers with structuredContent matching OUTPUT_SCHEMA.
+
+    The function itself is returned unchanged; it may answer with a string or content blocks.
+    """
+    def register(function):
+        @functools.wraps(function)
+        async def reply(*args, **kwargs):
+            answer = await function(*args, **kwargs)
+            content = [TextContent(type="text", text=answer)] if isinstance(answer, str) else answer
+            return ToolResult(content=content, structured_content={"result": _result_text(content)})
+
+        reply.__signature__ = inspect.signature(function).replace(return_annotation=ToolResult)
+        reply.__annotations__ = {**function.__annotations__, "return": ToolResult}
+        mcp.tool(output_schema=OUTPUT_SCHEMA, **options)(reply)
+        return function
+
+    return register
+
+
+@_published_tool(
     title="Get Queue Status",
     description="Get the status of the InvokeAI processing queue.",
     annotations=READ_ONLY_ANNOTATIONS,
@@ -1729,7 +1773,7 @@ async def get_queue_status(
     return _bounded_output(f"Queue Status:\n\n{json.dumps(response.json(), indent=2)}")
 
 
-@mcp.tool(
+@_published_tool(
     name="list_models",
     title="List Models",
     description="List available AI models in InvokeAI.",
@@ -1759,7 +1803,7 @@ async def list_models_tool(
         "resource link; see include_media."
     ),
     annotations=READ_ONLY_ANNOTATIONS,
-    output_schema=None,  # no structured copy of the base64 media
+    output_schema=None,  # never had one; content blocks only, so that clients show the preview
 )
 async def get_generation_result(
     batch_id: Annotated[str, Field(description="Batch ID returned by a generation that was still running", min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN)],
@@ -1997,26 +2041,26 @@ _WAIT_NOTE = (
 )
 
 if not READ_ONLY:
-    mcp.tool(
+    _published_tool(
         name="generate_video", title="Generate Video",
         description="Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result. "
         "To retry a call safely, pass the same idempotency_key: it queues nothing twice and returns the batch with its state.",
-        annotations=CREATE_ANNOTATIONS, output_schema=None,
+        annotations=CREATE_ANNOTATIONS,
     )(generate_video)
-    mcp.tool(
+    _published_tool(
         name="generate_image", title="Generate Image",
         description="Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL." + _WAIT_NOTE,
-        annotations=CREATE_ANNOTATIONS, output_schema=None,
+        annotations=CREATE_ANNOTATIONS,
     )(generate_image)
-    mcp.tool(
+    _published_tool(
         name="img2img", title="Image to Image",
         description="Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images." + _WAIT_NOTE,
-        annotations=CREATE_ANNOTATIONS, output_schema=None,
+        annotations=CREATE_ANNOTATIONS,
     )(img2img)
-    mcp.tool(
+    _published_tool(
         name="upscale_image", title="Upscale Image",
         description="Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image." + _WAIT_NOTE,
-        annotations=CREATE_ANNOTATIONS, output_schema=None,
+        annotations=CREATE_ANNOTATIONS,
     )(upscale_image_tool)
 
 def main() -> None:

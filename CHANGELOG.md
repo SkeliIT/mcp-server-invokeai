@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again; an unknown `batch_id` is reported instead of staying "running".
 
 ### Fixed
+- Clients holding the tool list of an older release no longer fail with "has an
+  output schema but did not return structured content" (the job was queued, the
+  `batch_id` was lost): `generate_video`, `generate_image`, `img2img` and
+  `upscale_image` publish the `{"result": string}` output schema again and always
+  return matching `structuredContent`.
 - Inline video and resources no longer exceed the client's 1 MiB SSE event limit
   ("SSE stream ended without a response"); large image resources are downscaled.
 - InvokeAI without the enqueue receipt API: no `idempotency_key` is sent, and a
