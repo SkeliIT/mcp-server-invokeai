@@ -66,7 +66,10 @@ def test_expired_share_is_removed_and_foreign_files_stay(monkeypatch, tmp_path):
     assert (tmp_path / "keep").exists()
 
 
-@pytest.mark.parametrize("kwargs", [{"status": 500}, {"body": b""}, {"max_bytes": "100"}])
+@pytest.mark.parametrize("kwargs", [
+    {"status": 500}, {"body": b""}, {"max_bytes": "100"}, {"total_bytes": 100},
+    {"body": b"<html>not a video</html>"},
+])
 def test_failure_keeps_the_answer_and_leaves_nothing(monkeypatch, tmp_path, kwargs):
     _wire(monkeypatch, tmp_path, **kwargs)
     text = _text()
@@ -81,7 +84,7 @@ def test_off_unless_both_settings_are_usable(monkeypatch, directory, url):
     assert "Download link" not in _text()
 
 
-@pytest.mark.parametrize("name", ["../x.mp4", "a/b.mp4", ".partial", "*.mp4", ""])
+@pytest.mark.parametrize("name", ["../x.mp4", "a/b.mp4", ".partial", "*.mp4", "", "setup.exe", "page.html"])
 def test_unexpected_names_are_not_published(name):
     assert not ShareStore.valid_name(name)
 
@@ -90,3 +93,11 @@ def test_log_does_not_contain_the_code(monkeypatch, tmp_path, caplog):
     _wire(monkeypatch, tmp_path)
     code = _shared(_text(), tmp_path).parent.name
     assert code not in caplog.text
+
+
+def test_another_account_does_not_get_the_same_link(monkeypatch, tmp_path):
+    _wire(monkeypatch, tmp_path, owner="alice")
+    first = _text()
+    calls = _wire(monkeypatch, tmp_path, owner="bob")
+    assert _shared(_text(), tmp_path) != _shared(first, tmp_path)
+    assert len(calls) == 1

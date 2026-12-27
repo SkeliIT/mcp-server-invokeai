@@ -1,5 +1,7 @@
 mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
 
+  * Publish only MP4 videos, reuse a download link only for the same account
+    and cap the share directory at 2 GiB.
   * Optional temporary download links for finished videos
     (INVOKEAI_SHARE_DIR, INVOKEAI_SHARE_URL).
   * Align package, module and entry point naming; retain legacy compatibility.

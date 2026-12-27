@@ -418,6 +418,10 @@ from anywhere.
 expires (`INVOKEAI_SHARE_TTL_HOURS`, 24). The server removes expired copies when
 it next creates a link; run a timer too if they must disappear on time.
 
+Only MP4 files are published, a link is reused only for the same InvokeAI URL and
+account, and all copies together may take at most 2 GiB. Let the web server serve
+`*.mp4` only.
+
 The server does not serve HTTP itself. The files are world-readable so that the
 web server can read them; restrict the directory above them, for example:
 
@@ -431,7 +435,10 @@ Alias /invokeai-files/ /var/lib/invokeai-share/
 <Directory /var/lib/invokeai-share>
     Options None
     AllowOverride None
-    Require all granted
+    Require all denied
+    <FilesMatch "\.mp4$">
+        Require all granted
+    </FilesMatch>
     Header set Content-Disposition attachment
 </Directory>
 ```

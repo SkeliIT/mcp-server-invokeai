@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Optional temporary download links for finished videos (`INVOKEAI_SHARE_DIR`,
   `INVOKEAI_SHARE_URL`, `INVOKEAI_SHARE_TTL_HOURS`, `INVOKEAI_SHARE_MAX_BYTES`).
+  Only MP4 files are published, links are reused per account, 2 GiB in total.
 - Finished videos come with a preview picture (frames via `ffmpeg`, otherwise
   InvokeAI's thumbnail) and a `resource_link`.
 - `include_media` (`preview`, `inline`, `none`) on `get_generation_result` and

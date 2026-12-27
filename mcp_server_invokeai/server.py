@@ -425,6 +425,7 @@ SHARES = ShareStore(
     os.environ.get("INVOKEAI_SHARE_URL", "").strip(),
     os.environ.get("INVOKEAI_SHARE_TTL_HOURS", ""),
     os.environ.get("INVOKEAI_SHARE_MAX_BYTES", ""),
+    owner=f"{INVOKEAI_BASE_URL}\n{os.environ.get('INVOKEAI_EMAIL', '')}",
 )
 
 
