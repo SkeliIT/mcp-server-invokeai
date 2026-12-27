@@ -6,6 +6,7 @@ Provides tools for image generation using a local InvokeAI instance.
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import os
@@ -116,6 +117,15 @@ class InvokeAIAuth(httpx.Auth):
         self.token = token
 
 
+def _is_loopback(host: Optional[str]) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host or "").is_loopback
+    except ValueError:
+        return False
+
+
 def _credentials() -> Optional[InvokeAIAuth]:
     """Return the auth handler, or None for an InvokeAI without sign-in."""
     identifier = os.environ.get("INVOKEAI_EMAIL", "")
@@ -124,6 +134,13 @@ def _credentials() -> Optional[InvokeAIAuth]:
         return None
     if not identifier or not password:
         raise ToolError("Set both INVOKEAI_EMAIL and INVOKEAI_PASSWORD, or neither.")
+    url = urlsplit(INVOKEAI_BASE_URL)
+    allow_insecure = os.environ.get("INVOKEAI_ALLOW_INSECURE_AUTH", "").lower() in ("true", "1", "yes")
+    if url.scheme != "https" and not _is_loopback(url.hostname) and not allow_insecure:
+        raise ToolError(
+            "Refusing to send the InvokeAI password over plain HTTP. Use an https INVOKEAI_BASE_URL, "
+            "or set INVOKEAI_ALLOW_INSECURE_AUTH=true if you trust the network."
+        )
     return InvokeAIAuth(identifier, password)
 
 

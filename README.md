@@ -111,6 +111,7 @@ pip install -e .
 | `INVOKEAI_BASE_URL`    | `http://127.0.0.1:9090`               | No     | HTTP(S) API URL; no credentials, query or fragment. Local/private addresses are intentional for InvokeAI.          |
 | `INVOKEAI_EMAIL`       | —                                     | No     | Sign-in name for an InvokeAI in multi-user mode; set together with the password. Give each user their own account. |
 | `INVOKEAI_PASSWORD`    | —                                     | No     | Password of that account (secret). The token is renewed automatically when it expires.                            |
+| `INVOKEAI_ALLOW_INSECURE_AUTH` | `false`                       | No     | Allow sign-in over plain HTTP to a non-loopback InvokeAI. The password is then readable on the network.           |
 | `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
 | `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |

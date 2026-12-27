@@ -47,6 +47,17 @@
           "isSecret": true
         },
         {
+          "name": "INVOKEAI_ALLOW_INSECURE_AUTH",
+          "description": "Send the password over plain HTTP to a non-loopback InvokeAI; only on a trusted network.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false",
+          "choices": [
+            "false",
+            "true"
+          ]
+        },
+        {
           "name": "INVOKEAI_READ_ONLY",
           "description": "Register only model listing and queue status tools when true.",
           "isRequired": false,

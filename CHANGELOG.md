@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - `INVOKEAI_EMAIL` and `INVOKEAI_PASSWORD` sign in to a multi-user InvokeAI;
-  the token is renewed when it expires.
+  the token is renewed when it expires. Over plain HTTP to a non-loopback host
+  this needs `INVOKEAI_ALLOW_INSECURE_AUTH=true`.
 - `generate_video` tool (Wan 2.2 image-to-video): queues the job and returns its
   `batch_id`; `get_generation_result` then returns the video URL (opening it
   requires an InvokeAI sign-in).

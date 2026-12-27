@@ -126,3 +126,22 @@ def test_get_generation_result_returns_video(monkeypatch):
     )
     result = asyncio.run(mod.get_generation_result("batch-1", 0))
     assert "/api/v1/videos/i/clip.mp4/full" in result[0].text
+
+
+@pytest.mark.parametrize("url,allow,accepted", [
+    ("http://10.0.0.5:9090", "", False),
+    ("http://10.0.0.5:9090", "true", True),
+    ("https://invoke.example", "", True),
+    ("http://127.0.0.1:9090", "", True),
+])
+def test_password_is_not_sent_over_plain_http_without_opt_in(monkeypatch, url, allow, accepted):
+    monkeypatch.setenv("INVOKEAI_BASE_URL", url)
+    monkeypatch.setenv("INVOKEAI_EMAIL", "user@example.com")
+    monkeypatch.setenv("INVOKEAI_PASSWORD", "secret")
+    monkeypatch.setenv("INVOKEAI_ALLOW_INSECURE_AUTH", allow)
+    mod = _module()
+    if accepted:
+        assert mod._credentials() is not None
+    else:
+        with pytest.raises(mod.ToolError, match="plain HTTP"):
+            mod._credentials()
