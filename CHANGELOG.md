@@ -8,8 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Optional temporary download links for finished videos (`INVOKEAI_SHARE_DIR`,
-  `INVOKEAI_SHARE_URL`, `INVOKEAI_SHARE_TTL_HOURS`, `INVOKEAI_SHARE_MAX_BYTES`).
+- Optional temporary download links for finished videos switched on by the operator in
+  `/etc/mcp-server-invokeai/share.json`.
   Only MP4 files are published, links are reused per account, 2 GiB in total.
 - Finished videos come with a preview picture (frames via `ffmpeg`, otherwise
   InvokeAI's thumbnail) and a `resource_link`.

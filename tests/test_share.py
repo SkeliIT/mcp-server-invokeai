@@ -1,6 +1,7 @@
 """Temporary download links; InvokeAI is mocked."""
 
 import asyncio
+import json
 import os
 import re
 import stat
@@ -10,7 +11,7 @@ import httpx
 import pytest
 
 from mcp_server_invokeai import server as mod
-from mcp_server_invokeai.share import ShareStore
+from mcp_server_invokeai.share import ShareStore, from_config
 
 VIDEO = b"\x00\x00\x00 ftypisom" + b"x" * 5000
 OUTPUT = {"video": {"video_name": "abc.mp4"}, "width": 832, "height": 480, "num_frames": 33}
@@ -115,3 +116,26 @@ def test_parallel_writers_cannot_exceed_the_total_cap(tmp_path):
     with pytest.raises(ValueError, match="full"):
         asyncio.run(store.publish("v.mp4", chunks()))
     assert not list(tmp_path.glob("*/v.mp4"))
+
+
+@pytest.mark.parametrize("base_url, enabled", [
+    ("http://ours:9090/", True), ("http://theirs:9090", False),
+])
+def test_only_the_listed_invokeai_is_shared(tmp_path, base_url, enabled):
+    config = tmp_path / "share.json"
+    config.write_text(json.dumps({"directory": str(tmp_path), "url": BASE, "invokeai_urls": ["http://ours:9090"]}))
+    assert from_config(config, base_url, "o").enabled is enabled
+
+
+@pytest.mark.parametrize("content", [None, "not json", "[]", "{}"])
+def test_missing_or_broken_configuration_disables_sharing(tmp_path, content):
+    config = tmp_path / "share.json"
+    if content is not None:
+        config.write_text(content)
+    assert not from_config(config, "http://ours:9090", "o").enabled
+
+
+def test_environment_cannot_enable_sharing(monkeypatch, tmp_path):
+    monkeypatch.setenv("INVOKEAI_SHARE_DIR", str(tmp_path))
+    monkeypatch.setenv("INVOKEAI_SHARE_URL", BASE)
+    assert not from_config(tmp_path / "none.json", mod.INVOKEAI_BASE_URL, "o").enabled

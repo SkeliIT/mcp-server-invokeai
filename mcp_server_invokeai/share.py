@@ -11,6 +11,7 @@ server only), and forbid directory listings.
 """
 
 import hashlib
+import json
 import logging
 import re
 import secrets
@@ -30,6 +31,26 @@ DEFAULT_TOTAL_BYTES = 2 * 1024 * 1024 * 1024  # all shares of all users together
 _CODE = re.compile(r"[A-Za-z0-9_-]{43}")
 # videos only: whoever chooses the InvokeAI URL must not get to publish other files
 _NAME = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,200}\.mp4")
+
+
+# Sharing is the operator's decision. It is read from this file only, never from the
+# environment: whoever can set the server's variables must not be able to switch it on.
+CONFIG_FILE = Path("/etc/mcp-server-invokeai/share.json")
+
+
+def from_config(path: Path, base_url: str, owner: str) -> "ShareStore":
+    """The store described by the operator's file, disabled unless it lists this InvokeAI."""
+    try:
+        config = json.loads(path.read_text())
+        allowed = {str(url).rstrip("/") for url in config["invokeai_urls"]}
+        if base_url.rstrip("/") in allowed:
+            return ShareStore(str(config["directory"]), str(config["url"]), str(config.get("ttl_hours", "")),
+                              str(config.get("max_bytes", "")), owner=owner)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        logger.warning("Ignoring the download link configuration: %s", type(exc).__name__)
+    return ShareStore("", "")
 
 
 class ShareStore:

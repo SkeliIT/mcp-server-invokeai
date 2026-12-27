@@ -34,7 +34,7 @@ from mcp.types import (
 from pydantic import Field
 
 from mcp_server_invokeai import media
-from mcp_server_invokeai.share import ShareStore
+from mcp_server_invokeai import share
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -420,12 +420,8 @@ def _resource_limit(uri: str) -> int:
     return min(MAX_INLINE_BYTES, room // 4 * 3)
 
 
-SHARES = ShareStore(
-    os.environ.get("INVOKEAI_SHARE_DIR", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_URL", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_TTL_HOURS", ""),
-    os.environ.get("INVOKEAI_SHARE_MAX_BYTES", ""),
-    owner=f"{INVOKEAI_BASE_URL}\n{os.environ.get('INVOKEAI_EMAIL', '')}",
+SHARES = share.from_config(
+    share.CONFIG_FILE, INVOKEAI_BASE_URL, f"{INVOKEAI_BASE_URL}\n{os.environ.get('INVOKEAI_EMAIL', '')}",
 )
 
 
