@@ -164,7 +164,7 @@ def test_backend_failures_are_safe(monkeypatch, caplog, failure):
             return httpx.Response(500, text=secret)
         if failure == "json":
             return httpx.Response(200, text=secret)
-        return httpx.Response(200, content=b"x" * (mod.MAX_RESPONSE_BYTES + 1))
+        return httpx.Response(200, content=b"x" * (mod.MAX_API_RESPONSE_BYTES + 1))
 
     async def run():
         from fastmcp import Client

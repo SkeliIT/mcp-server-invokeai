@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Finished videos come with a preview picture (frames via `ffmpeg`, otherwise
   InvokeAI's thumbnail) and a `resource_link`.
 - `include_media` (`preview`, `inline`, `none`) on `get_generation_result` and
-  `generate_video`; `INVOKEAI_MAX_INLINE_BYTES` (default 8 MiB).
+  `generate_video`; `INVOKEAI_MAX_INLINE_BYTES` (default 512 KiB).
+- `INVOKEAI_MAX_RESPONSE_BYTES` (default 960 KiB): one budget for a whole tool or
+  `resources/read` response, below the client's 1 MiB limit per SSE event.
 - Resources `invokeai://videos/{video_name}` and `invokeai://images/{image_name}`;
   image results link to them.
 - `INVOKEAI_MAX_WAIT_SECONDS` (default 25) limits how long one call waits, so no
@@ -23,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again; an unknown `batch_id` is reported instead of staying "running".
 
 ### Fixed
+- Inline video and resources no longer exceed the client's 1 MiB SSE event limit
+  ("SSE stream ended without a response"); large image resources are downscaled.
+- InvokeAI without the enqueue receipt API: no `idempotency_key` is sent, and a
+  caller's key is refused instead of silently guaranteeing nothing (or every job
+  failing with HTTP 422). HTTP 429 from enqueue is explained.
 - Errors now say why: a missing model, InvokeAI's `detail` on a failed request
   and the queue item's error on a failed generation, instead of the generic
   "Error calling tool".

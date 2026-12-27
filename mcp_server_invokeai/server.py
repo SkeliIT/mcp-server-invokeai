@@ -23,6 +23,7 @@ import httpx
 from PIL import Image
 from fastmcp import FastMCP
 from fastmcp.exceptions import ResourceError, ToolError
+from fastmcp.resources import ResourceContent, ResourceResult
 from fastmcp.server.dependencies import get_context
 from mcp.types import (
     BlobResourceContents, EmbeddedResource, ImageContent, ResourceLink, TextContent, ToolAnnotations,
@@ -83,22 +84,35 @@ def _byte_limit(name: str, raw: str | None, default: int) -> int:
     return int(raw)
 
 
-# Largest file sent whole (before base64, which adds a third). The default leaves room
-# under mcprack's PROXY_MAX_RESPONSE_BYTES (16 MiB) for base64 and the preview.
+# The MCP client (python3-mcp, also inside mcprack's aggregate) accepts at most 1 MiB in one
+# server-sent event and otherwise fails with "SSE stream ended without a response". So one
+# whole tool or resources/read response - base64 blocks, text and envelope - gets a budget
+# below that. mcprack's PROXY_MAX_RESPONSE_BYTES (16 MiB) is not what decides here.
+# Raise it only for clients with a larger max_sse_event_size.
+MIN_TOOL_RESPONSE_BYTES = 256 * 1024  # room for the text answers and a small preview
+MAX_TOOL_RESPONSE_BYTES = _byte_limit(
+    "INVOKEAI_MAX_RESPONSE_BYTES", os.environ.get("INVOKEAI_MAX_RESPONSE_BYTES"), 960 * 1024,
+)
+if MAX_TOOL_RESPONSE_BYTES < MIN_TOOL_RESPONSE_BYTES:
+    logger.warning("INVOKEAI_MAX_RESPONSE_BYTES is too small; using %d", MIN_TOOL_RESPONSE_BYTES)
+    MAX_TOOL_RESPONSE_BYTES = MIN_TOOL_RESPONSE_BYTES
+ENVELOPE_BYTES = 4096  # JSON-RPC and SSE framing around the content, generously
+# Largest file sent whole (before base64, which adds a third); the response budget applies too.
 MAX_INLINE_BYTES = _byte_limit(
-    "INVOKEAI_MAX_INLINE_BYTES", os.environ.get("INVOKEAI_MAX_INLINE_BYTES"), 8 * 1024 * 1024,
+    "INVOKEAI_MAX_INLINE_BYTES", os.environ.get("INVOKEAI_MAX_INLINE_BYTES"), 512 * 1024,
 )
 POLL_SECONDS = 2.0  # never ask InvokeAI about a batch more often than this
 PROGRESS_SECONDS = 5.0  # nor send MCP progress more often than this
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024  # an answer of the InvokeAI API
 MAX_ERROR_CHARS = 500
 # Full-size download; a 4x upscale PNG is tens of megabytes. Only a preview is returned.
 MAX_IMAGE_BYTES = 100 * 1024 * 1024
-# Clients cap one server-sent event at 1 MiB; base64 adds a third on top of this.
-MAX_INLINE_IMAGE_BYTES = 512 * 1024
+MAX_INLINE_IMAGE_BYTES = 512 * 1024  # a preview picture, before base64
+# ...and small enough to share a response with the text (at most 128 KiB as JSON).
+MAX_PREVIEW_BYTES = min(MAX_INLINE_IMAGE_BYTES, (MAX_TOOL_RESPONSE_BYTES - 128 * 1024) * 3 // 4)
 MAX_PREVIEW_SIDE = 1024
 MAX_VIDEO_PREVIEW_SIDE = 768
 MAX_OUTPUT_CHARS = 16000
@@ -222,9 +236,10 @@ async def _error_detail(response: httpx.Response) -> str:
 class InvokeAIHTTPError(ToolError):
     """InvokeAI answered with an error status."""
 
-    def __init__(self, message: str, status_code: int):
+    def __init__(self, message: str, status_code: int, detail: str = ""):
         super().__init__(message)
         self.status_code = status_code
+        self.detail = detail
 
 
 class InvokeAIUnavailable(ToolError):
@@ -258,13 +273,13 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
                 raise InvokeAIHTTPError(
                     f"InvokeAI returned HTTP {response.status_code}{f': {detail}' if detail else ''}. "
                     "Check the selected image/model/queue and the InvokeAI service configuration.",
-                    response.status_code,
+                    response.status_code, detail,
                 )
             if response.status_code == 204:
                 return httpx.Response(204, request=response.request)
             body = bytearray()
             async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                if len(body) + len(chunk) > MAX_API_RESPONSE_BYTES:
                     raise ToolError("InvokeAI response exceeds the 2 MiB limit; narrow the request.")
                 body.extend(chunk)
             result = httpx.Response(
@@ -290,7 +305,7 @@ def _preview(data: bytes, max_side: int = MAX_PREVIEW_SIDE) -> bytes:
         while True:
             output = io.BytesIO()
             flat.save(output, "JPEG", quality=85)
-            if output.tell() <= MAX_INLINE_IMAGE_BYTES:
+            if output.tell() <= MAX_PREVIEW_BYTES:
                 return output.getvalue()
             flat = flat.resize((max(1, flat.width * 3 // 4), max(1, flat.height * 3 // 4)))
     except (OSError, Image.DecompressionBombError):
@@ -384,7 +399,21 @@ async def _video_size(video_name: str) -> Optional[int]:
     return size if isinstance(size, int) else None
 
 
-async def _video_result(batch_id: str, output: dict, include_media: str) -> list:
+def _response_bytes(content: list) -> int:
+    """Size of a tool response with these blocks, as serialized for the client."""
+    return ENVELOPE_BYTES + sum(
+        len(block.model_dump_json(by_alias=True, exclude_none=True).encode()) + 1 for block in content
+    )
+
+
+def _resource_limit(uri: str) -> int:
+    """Largest file that resources/read can return: the file limit or what fits the budget."""
+    room = MAX_TOOL_RESPONSE_BYTES - ENVELOPE_BYTES - len(uri) - 200
+    return min(MAX_INLINE_BYTES, room // 4 * 3)
+
+
+async def _video_result(batch_id: str, output: dict, include_media: str, head: Optional[str] = None) -> list:
+    first = [TextContent(type="text", text=head)] if head else []
     video_name = output["video"]["video_name"]
     video_url = urljoin(INVOKEAI_BASE_URL, _file_path("videos", video_name))
     text = (
@@ -393,7 +422,7 @@ async def _video_result(batch_id: str, output: dict, include_media: str) -> list
         f"Video URL (internal network only, needs an InvokeAI sign-in): {video_url}"
     )
     if include_media == "none":
-        return [TextContent(type="text", text=_bounded_output(text))]
+        return [*first, TextContent(type="text", text=_bounded_output(text))]
 
     inline = include_media == "inline"
     video, size, problem = None, None, ""
@@ -411,37 +440,51 @@ async def _video_result(batch_id: str, output: dict, include_media: str) -> list
         video_name, video if frames_possible else None, output.get("num_frames"),
         problem or "ffmpeg is not installed",
     )
-    notes = [note]
     if size is None:
         size = await _video_size(video_name)
 
-    embedded = None
-    too_large = size is not None and size > MAX_INLINE_BYTES
-    if inline and video is not None and not too_large:
-        embedded = EmbeddedResource(type="resource", resource=BlobResourceContents(
-            uri=f"invokeai://videos/{quote(video_name, safe='')}", mimeType="video/mp4",
-            blob=base64.b64encode(video).decode("ascii"),
-        ))
-    elif inline:
-        if too_large or (video is None and "too large" in problem):
-            measured = f"{size} bytes" if size is not None else "size unknown"
-            notes.append(
-                f"The video is too large for inline transfer ({measured}, limit INVOKEAI_MAX_INLINE_BYTES="
-                f"{MAX_INLINE_BYTES}), so it was not included; resources/read has the same limit."
-            )
-        else:
-            notes.append(f"The video was not included: {problem}")
-    elif size is not None:
-        notes.append(
-            f"The video has {size} bytes; "
-            + (f"that is over the {MAX_INLINE_BYTES}-byte limit for transfer through this server."
-               if too_large else "read the linked resource to fetch it.")
-        )
+    uri = f"invokeai://videos/{quote(video_name, safe='')}"
+    link = _resource_link("videos", video_name, "video/mp4", size)
 
-    content = [TextContent(type="text", text=_bounded_output("\n\n".join([text, *notes])))]
-    content += [block for block in (preview, embedded) if block is not None]
-    content.append(_resource_link("videos", video_name, "video/mp4", size))
-    return content
+    def answer(notes: list[str], *blocks: Any) -> list:
+        message = TextContent(type="text", text=_bounded_output("\n\n".join([text, *notes])))
+        return [*first, message, *(block for block in blocks if block is not None), link]
+
+    too_large = size is not None and size > MAX_INLINE_BYTES
+    if not inline:
+        if size is None:
+            return answer([note], preview)
+        fate = (
+            "read the linked resource to fetch it." if size <= _resource_limit(uri)
+            else f"that is over the {_resource_limit(uri)}-byte limit for transfer through this server."
+        )
+        return answer([note, f"The video has {size} bytes; {fate}"], preview)
+    if too_large or (video is None and "too large" in problem):
+        measured = f"{size} bytes" if size is not None else "size unknown"
+        return answer([note, (
+            f"The video is too large for inline transfer ({measured}, limit INVOKEAI_MAX_INLINE_BYTES="
+            f"{MAX_INLINE_BYTES}), so it was not included; resources/read has the same limit."
+        )], preview)
+    if video is None:
+        return answer([note, f"The video was not included: {problem}"], preview)
+
+    embedded = EmbeddedResource(type="resource", resource=BlobResourceContents(
+        uri=uri, mimeType="video/mp4", blob=base64.b64encode(video).decode("ascii"),
+    ))
+    content = answer([note], preview, embedded)
+    if _response_bytes(content) <= MAX_TOOL_RESPONSE_BYTES:
+        return content
+    # The video is what was asked for, so the picture gives way first.
+    content = answer(
+        [note if preview is None else "The preview picture was left out so that the video fits."], embedded,
+    )
+    if _response_bytes(content) <= MAX_TOOL_RESPONSE_BYTES:
+        return content
+    fate = " Read the linked resource instead." if len(video) <= _resource_limit(uri) else ""
+    return answer([note, (
+        f"The video was not included: its {len(video)} bytes would make the response larger than the limit "
+        f"INVOKEAI_MAX_RESPONSE_BYTES={MAX_TOOL_RESPONSE_BYTES}.{fate}"
+    )], preview)
 
 
 def _bounded_output(text: str) -> str:
@@ -467,6 +510,69 @@ def _queue_key(tool: str, idempotency_key: str) -> str:
     return f"mcp:{tool}:{idempotency_key}"
 
 
+# InvokeAI releases without the enqueue receipt API answer 404 on it (which would read as
+# "key unknown") and ignore or reject (422) batch.idempotency_key, so ask before relying on
+# it. The operation in the instance's own OpenAPI schema is checked rather than a minimal
+# version: it states what this server can do, also for development builds and forks.
+RECEIPT_OPERATION = b'"get_enqueue_batch_receipt"'
+MAX_OPENAPI_BYTES = 32 * 1024 * 1024  # about 3 MB today; read in chunks and not kept
+_receipt_api: Optional[bool] = None  # None: not found out yet
+_receipt_lock = asyncio.Lock()
+
+
+async def _probe_receipt_api() -> Optional[bool]:
+    """Whether the schema lists the receipt operation; None when it cannot be read."""
+    try:
+        async with get_client().stream("GET", "/openapi.json") as response:
+            if not response.is_success:
+                reason = f"HTTP {response.status_code}"
+            else:
+                tail, read, schema = b"", 0, False
+                async for chunk in response.aiter_bytes():
+                    data = tail + chunk
+                    if RECEIPT_OPERATION in data:
+                        return True
+                    schema = schema or b'"paths"' in data
+                    read += len(chunk)
+                    if read > MAX_OPENAPI_BYTES:
+                        reason = "the schema is too large"
+                        break
+                    tail = data[-len(RECEIPT_OPERATION):]
+                else:
+                    if schema:
+                        return False
+                    reason = "the answer is not an OpenAPI schema"
+    except httpx.HTTPError as exc:
+        reason = type(exc).__name__  # the message could carry the URL
+    logger.warning("Cannot read the InvokeAI API schema (%s); working without idempotency keys", reason)
+    return None
+
+
+async def _has_receipt_api() -> Optional[bool]:
+    """Probe on the first use and remember a definite answer while the process lives.
+
+    An unreadable schema is not remembered: InvokeAI restarting at the first call must not
+    switch idempotency off until this server is restarted.
+    """
+    global _receipt_api
+    async with _receipt_lock:
+        if _receipt_api is None:
+            _receipt_api = await _probe_receipt_api()
+    return _receipt_api
+
+
+def _no_idempotency(supported: Optional[bool]) -> ToolError:
+    reason = (
+        "This InvokeAI instance does not support idempotency keys (no enqueue receipt API)"
+        if supported is False else
+        "It could not be verified that this InvokeAI instance supports idempotency keys"
+    )
+    return ToolError(
+        f"{reason}, so nothing was queued. Call again without idempotency_key; such a call is not safe to "
+        "repeat blindly."
+    )
+
+
 async def _queued_batch(key: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[str]:
     """The batch InvokeAI already accepted under this key, or None.
 
@@ -490,35 +596,60 @@ async def _lookup(tool: str, idempotency_key: Optional[str]) -> Optional[str]:
     """Ask before building the job: a repeat must not upload or queue anything again."""
     if not idempotency_key:
         return None
+    supported = await _has_receipt_api()
+    if not supported:
+        raise _no_idempotency(supported)
     return await _queued_batch(_queue_key(tool, idempotency_key))
 
 
 async def enqueue_graph(graph: dict, tool: str, idempotency_key: Optional[str] = None,
                         queue_id: str = DEFAULT_QUEUE_ID) -> str:
-    """Enqueue a graph and return its batch_id, never queuing one key twice."""
-    # Without a caller's key, make one: it settles whether a lost answer had queued the job.
-    idempotency_key = idempotency_key or uuid.uuid4().hex
-    key = _queue_key(tool, idempotency_key)
-    batch = {"batch": {"graph": graph, "runs": 1, "data": None, "idempotency_key": key}}
+    """Enqueue a graph and return its batch_id; with the receipt API never queue one key twice."""
+    supported = await _has_receipt_api()
+    if idempotency_key and not supported:
+        raise _no_idempotency(supported)
+    batch: dict[str, Any] = {"graph": graph, "runs": 1, "data": None}
+    key = None
+    if supported:
+        # Without a caller's key, make one: it settles whether a lost answer had queued the job.
+        idempotency_key = idempotency_key or uuid.uuid4().hex
+        key = batch["idempotency_key"] = _queue_key(tool, idempotency_key)
     try:
-        response = await _request("POST", f"/api/v1/queue/{queue_id}/enqueue_batch", json=batch)
+        response = await _request("POST", f"/api/v1/queue/{queue_id}/enqueue_batch", json={"batch": batch})
     except ToolError as exc:
+        if isinstance(exc, InvokeAIHTTPError) and exc.status_code == 429:
+            raise ToolError(
+                f"InvokeAI is refusing new jobs (HTTP 429{f': {exc.detail}' if exc.detail else ''}); nothing "
+                "was queued. It keeps too many enqueue receipts: new jobs are accepted again only after older "
+                "ones are acknowledged by the client that queued them (POST /api/v1/queue/{queue_id}/"
+                "enqueue_batch/acknowledge with its idempotency_key); acknowledged receipts expire after "
+                "7 days. Do not retry in a loop; ask the InvokeAI administrator."
+            ) from None
         # A lost answer, or a concurrent call with the same key (HTTP 409).
-        try:
-            existing = await _queued_batch(key, queue_id)
-        except ToolError:
-            existing = None
+        existing = None
+        if key:
+            try:
+                existing = await _queued_batch(key, queue_id)
+            except ToolError:
+                pass
         if existing:
             return existing
         if not isinstance(exc, InvokeAIUnavailable):
             raise
+        retry = (
+            f"To retry, call {tool} again with idempotency_key=\"{idempotency_key}\" and the same arguments; "
+            "that cannot queue it twice." if key else
+            "Idempotency keys are not available, so check get_queue_status and the InvokeAI gallery before "
+            "calling again."
+        )
         raise InvokeAIUnavailable(
-            f"{exc} It is unknown whether the job was queued, so there is no batch_id. To retry, call {tool} "
-            f"again with idempotency_key=\"{idempotency_key}\" and the same arguments; that cannot queue it twice."
+            f"{exc} It is unknown whether the job was queued, so there is no batch_id. {retry}"
         ) from None
     result = response.json()
     batch_id = result["batch"]["batch_id"]
     _remember_item(batch_id, result.get("item_ids"))
+    if not key:
+        return batch_id
     try:
         # Lets InvokeAI collect the receipt after its retention period.
         await _request(
@@ -1430,7 +1561,8 @@ IncludeMedia = Annotated[Literal["preview", "inline", "none"], Field(
     description=(
         "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) "
         "and a resource link. inline: also the whole video as an embedded resource, only up to "
-        f"{MAX_INLINE_BYTES} bytes - it can cost the model many tokens. none: text only."
+        f"{MAX_INLINE_BYTES} bytes and if the whole response stays within {MAX_TOOL_RESPONSE_BYTES} bytes - "
+        "it can cost the model many tokens. none: text only."
     ),
 )]
 
@@ -1445,7 +1577,8 @@ def _view_url(image_name: str) -> str:
 IdempotencyKey = Annotated[Optional[str], Field(
     description=(
         "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the "
-        "batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+        "batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). "
+        "Refused when InvokeAI has no enqueue receipt API."
     ),
     min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN,
 )]
@@ -1579,8 +1712,7 @@ async def _existing_video(batch_id: str, include_media: str = "preview") -> str 
         return head + str(exc)
     for output in completed.get("result", {}).get("outputs", {}).values():
         if output.get("type") == "video_output":
-            return [TextContent(type="text", text=head.strip()),
-                    *await _video_result(batch_id, output, include_media)]
+            return await _video_result(batch_id, output, include_media, head=head.strip())
     return head + f"It has completed: call get_generation_result with batch_id=\"{batch_id}\" for the result."
 
 
@@ -1791,17 +1923,41 @@ def _resource_name(name: str) -> str:
     return name
 
 
-async def _resource_file(kind: str, name: str, what: str) -> bytes:
-    name = _resource_name(name)
+def _too_large(what: str, size: Optional[int], limit: int) -> ResourceError:
+    measured = f"{size} bytes" if size is not None else "size unknown"
+    variable = "INVOKEAI_MAX_INLINE_BYTES" if limit == MAX_INLINE_BYTES else "INVOKEAI_MAX_RESPONSE_BYTES"
+    return ResourceError(f"The {what} is too large to transfer ({measured}, limit {limit} bytes set by {variable}).")
+
+
+async def _resource_download(kind: str, name: str, what: str, limit: int) -> bytes:
     try:
-        return await _download(_file_path(kind, name), MAX_INLINE_BYTES, what)
+        return await _download(_file_path(kind, name), limit, what)
     except MediaTooLarge as exc:
-        measured = f"{exc.size} bytes" if exc.size is not None else "size unknown"
-        raise ResourceError(
-            f"The {what} is too large to transfer ({measured}, limit INVOKEAI_MAX_INLINE_BYTES={MAX_INLINE_BYTES})."
-        ) from None
+        size = exc.size
+        if size is None and kind == "videos":
+            size = await _video_size(name)
+        raise _too_large(what, size, limit) from None
     except ToolError as exc:
         raise ResourceError(str(exc)) from None
+
+
+def _smaller_png(data: bytes, limit: int) -> Optional[bytes]:
+    """A downscaled PNG copy of at most `limit` bytes, or None if none can be made."""
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            image = source.convert("RGBA")
+        scale = min(0.9, (limit / len(data)) ** 0.5)  # first guess, then step down
+        while True:
+            copy = image.resize((max(1, int(image.width * scale)), max(1, int(image.height * scale))))
+            output = io.BytesIO()
+            copy.save(output, "PNG")
+            if output.tell() <= limit:
+                return output.getvalue()
+            if max(copy.size) <= 64:
+                return None
+            scale *= 0.75
+    except (OSError, Image.DecompressionBombError):
+        return None
 
 
 @mcp.resource(
@@ -1809,15 +1965,30 @@ async def _resource_file(kind: str, name: str, what: str) -> bytes:
     description="A finished InvokeAI video (MP4) by its Video Name.", mime_type="video/mp4",
 )
 async def video_resource(video_name: str) -> bytes:
-    return await _resource_file("videos", video_name, "video")
+    name = _resource_name(video_name)
+    limit = _resource_limit(f"invokeai://videos/{name}")
+    return await _resource_download("videos", name, "video", limit)
 
 
 @mcp.resource(
     "invokeai://images/{image_name}", name="image", title="Generated Image",
-    description="A full-size InvokeAI image by its Image Name.", mime_type="image/png",
+    description="An InvokeAI image by its Image Name; a file over the transfer limit comes as a downscaled PNG copy.",
+    mime_type="image/png",
 )
-async def image_resource(image_name: str) -> bytes:
-    return await _resource_file("images", image_name, "image")
+async def image_resource(image_name: str) -> bytes | ResourceResult:
+    name = _resource_name(image_name)
+    limit = _resource_limit(f"invokeai://images/{name}")
+    if limit <= 0:  # INVOKEAI_MAX_INLINE_BYTES=0 switches the transfer off
+        raise _too_large("image", None, limit)
+    data = await _resource_download("images", name, "image", MAX_IMAGE_BYTES)
+    if len(data) <= limit:
+        return data
+    copy = await asyncio.to_thread(_smaller_png, data, limit)
+    if copy is None:
+        raise _too_large("image", len(data), limit)
+    return ResourceResult([ResourceContent(
+        copy, mime_type="image/png", meta={"downscaled": True, "originalBytes": len(data)},
+    )])
 
 
 _WAIT_NOTE = (

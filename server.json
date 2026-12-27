@@ -97,10 +97,17 @@
         },
         {
           "name": "INVOKEAI_MAX_INLINE_BYTES",
-          "description": "Largest file in bytes (before base64) sent inline or through resources/read; 0 switches both off.",
+          "description": "Largest file in bytes (before base64) sent inline or through resources/read; 0 switches both off. The response limit INVOKEAI_MAX_RESPONSE_BYTES applies too.",
           "isRequired": false,
           "isSecret": false,
-          "default": "8388608"
+          "default": "524288"
+        },
+        {
+          "name": "INVOKEAI_MAX_RESPONSE_BYTES",
+          "description": "Largest whole tool or resources/read response in bytes (at least 262144). Keep it under 1 MiB, the MCP client's limit for one SSE event, unless the client's max_sse_event_size is higher.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "983040"
         }
       ]
     }
@@ -140,6 +147,7 @@
               "readOnlyHint": true
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "queue_id": {
                   "default": "default",
@@ -150,8 +158,7 @@
                   "type": "string"
                 }
               },
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -165,6 +172,7 @@
               "readOnlyHint": true
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "model_type": {
                   "default": "main",
@@ -180,8 +188,7 @@
                   "type": "string"
                 }
               },
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -195,6 +202,7 @@
               "readOnlyHint": true
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "batch_id": {
                   "description": "Batch ID returned by a generation that was still running",
@@ -212,7 +220,7 @@
                 },
                 "include_media": {
                   "default": "preview",
-                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 8388608 bytes - it can cost the model many tokens. none: text only.",
+                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 524288 bytes and if the whole response stays within 983040 bytes - it can cost the model many tokens. none: text only.",
                   "enum": [
                     "preview",
                     "inline",
@@ -224,8 +232,7 @@
               "required": [
                 "batch_id"
               ],
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -239,6 +246,7 @@
               "readOnlyHint": false
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "image_name of a previous generation, or a path to the first frame on the server",
@@ -316,11 +324,11 @@
                     }
                   ],
                   "default": null,
-                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
                 },
                 "include_media": {
                   "default": "preview",
-                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 8388608 bytes - it can cost the model many tokens. none: text only.",
+                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 524288 bytes and if the whole response stays within 983040 bytes - it can cost the model many tokens. none: text only.",
                   "enum": [
                     "preview",
                     "inline",
@@ -333,8 +341,7 @@
                 "image_path",
                 "prompt"
               ],
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -348,6 +355,7 @@
               "readOnlyHint": false
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "prompt": {
                   "description": "The text prompt describing the image to generate",
@@ -492,14 +500,13 @@
                     }
                   ],
                   "default": null,
-                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
                 }
               },
               "required": [
                 "prompt"
               ],
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -513,6 +520,7 @@
               "readOnlyHint": false
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the source image file to transform, OR image_name from a previous generation",
@@ -656,15 +664,14 @@
                     }
                   ],
                   "default": null,
-                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
                 }
               },
               "required": [
                 "image_path",
                 "prompt"
               ],
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           },
           {
@@ -678,6 +685,7 @@
               "readOnlyHint": false
             },
             "inputSchema": {
+              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the image file to upscale, OR image_name from a previous generation",
@@ -713,14 +721,13 @@
                     }
                   ],
                   "default": null,
-                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
                 }
               },
               "required": [
                 "image_path"
               ],
-              "type": "object",
-              "additionalProperties": false
+              "type": "object"
             }
           }
         ],

@@ -117,7 +117,8 @@ pip install -e .
 | `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |
 | `INVOKEAI_GENERATION_TIMEOUT` | `240`                          | No     | Seconds to wait for a queued generation/upscale before reporting it as still running (see `get_generation_result`). |
 | `INVOKEAI_MAX_WAIT_SECONDS` | `25`                          | No     | Longest time one tool call waits for a job; longer `wait_seconds` and `INVOKEAI_GENERATION_TIMEOUT` are shortened to it. |
-| `INVOKEAI_MAX_INLINE_BYTES` | `8388608`                     | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
+| `INVOKEAI_MAX_INLINE_BYTES` | `524288`                      | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
+| `INVOKEAI_MAX_RESPONSE_BYTES` | `983040`                    | No     | Largest whole tool or `resources/read` response, at least `262144`. See "Size limits". |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
@@ -147,34 +148,16 @@ return the image or the pending `batch_id`. The other arguments are not compared
 so use a new key for a new job, including a retry of a failed or canceled one. Keys
 are scoped to the tool and the InvokeAI account. They are stored by InvokeAI in its
 queue database (receipts, kept about 7 days), so they survive a restart of this
-server. This uses the `enqueue_batch/receipt` API of InvokeAI 7; an InvokeAI
-without it does not deduplicate. Without a key, the server makes one internally
-and, if the answer to an enqueue is lost, checks whether the job was queued.
+server.
 
-While InvokeAI runs a large video job its API can be slow, and if the host runs
-out of memory the service is killed and restarted. The errors tell these apart:
-*stopped or restarting* (connection refused), *connection timed out* (network),
-*API is busy* (connected, no answer within `INVOKEAI_REQUEST_TIMEOUT`) and
-*connection broke*. Polling retries all of them until its wait budget is used up,
-then reports the `batch_id` as state unknown. InvokeAI cancels running jobs when
-it restarts; such a batch is reported as canceled. In mcprack, set the server's
-*Request timeout* above `INVOKEAI_MAX_WAIT_SECONDS` plus the time to upload and
-download images (the default for a server without one is 10 s, 25 s inside an
-aggregate).
+**InvokeAI without the receipt API.** Keys need the `enqueue_batch/receipt` API.
+On the first enqueue the server looks for it in InvokeAI's `/openapi.json` and
+remembers the answer while it runs. Without it (or if the schema cannot be read,
+which is logged and asked again next time) jobs are queued as usual, but a call
+with `idempotency_key` is refused: the guarantee "never twice" could not be kept.
 
-API responses larger than 2 MiB fail explicitly, and tool text is capped at
-16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
-50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,
-and identifiers to letters, digits, underscores, hyphens and dots.
-Existing tool and parameter names are unchanged; `wait_seconds` now defaults to the wait cap.
-
-`server.json` is the canonical registry/catalog metadata, installed at
-`/usr/share/mcp-server-invokeai/server.json`. `lhm.plugin.json` is retained for
-legacy consumers. The server-kind UUID is permanent across future releases.
-The combined InvokeAI/MCP SVG icon is installed into the hicolor scalable
-application icon theme and referenced by AppStream and the registry manifest.
-The InvokeAI mark is Apache-2.0; the MCP mark and composite layout are MIT.
-The marks retain their respective ownership and do not imply endorsement.
+If InvokeAI answers HTTP 429 to a new job, it holds too many unacknowledged
+receipts and accepts no new jobs until older ones are acknowledged.
 
 ### Upstream tracking
 
@@ -376,7 +359,7 @@ Credentials and tokens never appear in answers, URLs or logs.
 | Value | A finished video returns |
 | ----- | ------------------------ |
 | `preview` (default) | text, a preview picture (JPEG, at most 768 px) and a `resource_link` |
-| `inline` | the same plus the whole MP4 as an embedded resource, if it fits the limit |
+| `inline` | the same plus the whole MP4 as an embedded resource, if it fits the limits; the picture is left out when only the video fits |
 | `none` | text only |
 
 For an image, `preview` and `inline` both return the usual downscaled image and
@@ -392,13 +375,27 @@ says so. If neither works, the answer says why and the call still succeeds.
 `invokeai://images/{image_name}` (resource templates) return the full file
 through `resources/read`, without generating anything again.
 
-**Size limits.** `inline` and `resources/read` refuse files over
-`INVOKEAI_MAX_INLINE_BYTES` (8 MiB). base64 adds about a third, so the default
-stays under mcprack's relay limit `PROXY_MAX_RESPONSE_BYTES` (16 MiB). Keep
-about `INVOKEAI_MAX_INLINE_BYTES × 1.34` plus 1 MiB below the relay's limit when
-raising either. Some clients have lower limits of their own, for instance 1 MiB
-per server-sent event, and may reject a large `inline` answer. Use `inline`
-only when needed: a client may put the base64 text into the model's context.
+**Size limits.** What decides is the MCP client, not the server in between: the
+`python3-mcp` client, which mcprack's aggregated endpoint uses too, accepts at
+most **1 MiB in one server-sent event** (`max_sse_event_size`). A larger answer
+is not truncated; the call fails with "SSE stream ended without a response".
+mcprack's `PROXY_MAX_RESPONSE_BYTES` (16 MiB) does not change that.
+
+So each tool or `resources/read` response has one budget,
+`INVOKEAI_MAX_RESPONSE_BYTES` (960 KiB, leaving room for the JSON-RPC
+envelope), counting text, preview and file after base64. A file must also fit
+`INVOKEAI_MAX_INLINE_BYTES` (512 KiB before base64); the smaller limit applies.
+
+- `inline`: video with preview; if that is too large, the video without the
+  preview; if the video alone is too large, the preview, the `resource_link`
+  and a message with the size, the limit and the variable to change.
+- `resources/read`: a video over the limit is an error with its size and the
+  limit. An image over the limit comes as a downscaled PNG copy under the same
+  URI (`_meta`: `downscaled`, `originalBytes`), or an error if that is not possible.
+
+Raise the two variables only if **every** client on the way has a larger
+`max_sse_event_size`. Use `inline` only when needed: a client may put the base64
+text into the model's context.
 
 **mcprack.** Resources work through the address of the single server. The
 aggregated endpoint renames resource URIs, so a `resource_link` from a tool

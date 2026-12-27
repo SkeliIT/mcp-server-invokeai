@@ -33,10 +33,22 @@ class FakeInvokeAI:
         self.acknowledged = []
         self.requests = []
         self.lose_answer = False
+        self.schema = "receipts"  # "receipts", "old", or an HTTP status for an unreadable schema
+        self.old_key_answer = None  # how an old InvokeAI treats batch.idempotency_key
+        self.batches = []
+        self.enqueue_status = None
 
     def __call__(self, request):
         path = request.url.path
         self.requests.append(path)
+        if path == "/openapi.json":
+            if isinstance(self.schema, int):
+                return httpx.Response(self.schema, json={"detail": "Not Found"})
+            operation = "get_enqueue_batch_receipt" if self.schema == "receipts" else "enqueue_batch"
+            padding = "x" * 100_000  # the marker sits far inside the real schema
+            return httpx.Response(200, content=json.dumps(
+                {"openapi": "3.1.0", "info": padding, "paths": {"/p": {"get": {"operationId": operation}}}},
+            ).encode())
         if path.endswith("/enqueue_batch/receipt"):
             key = request.url.params["idempotency_key"]
             if key not in self.receipts:
@@ -46,7 +58,13 @@ class FakeInvokeAI:
             self.acknowledged.append(json.loads(request.content)["idempotency_key"])
             return httpx.Response(204)
         if path.endswith("/enqueue_batch"):
-            key = json.loads(request.content)["batch"]["idempotency_key"]
+            batch = json.loads(request.content)["batch"]
+            self.batches.append(batch)
+            if self.enqueue_status:
+                return httpx.Response(self.enqueue_status, json={"detail": "Too many unacknowledged enqueue requests"})
+            if "idempotency_key" in batch and self.old_key_answer == 422:
+                return httpx.Response(422, json={"detail": "Extra inputs are not permitted"})
+            key = batch.get("idempotency_key")
             batch_id = f"batch-{len(self.enqueued) + 1}"
             self.enqueued.append(key)
             self.receipts[key] = batch_id
@@ -198,3 +216,69 @@ def test_repeated_image_call_queues_once(setup, tool, arguments):
 
     asyncio.run(run())
     assert backend.enqueued == [f"mcp:{tool}:k1"]
+
+
+@pytest.mark.parametrize("old_key_answer", [None, 422], ids=["key-ignored-404", "key-rejected-422"])
+def test_without_receipt_api_jobs_queue_without_a_key(setup, old_key_answer):
+    mod, backend, _ = setup()
+    backend.schema, backend.old_key_answer = "old", old_key_answer
+    assert "batch-1" in _video(mod)
+    assert "batch-2" in _video(mod)
+    assert all("idempotency_key" not in batch for batch in backend.batches)
+    assert not [p for p in backend.requests if p.endswith(("/receipt", "/acknowledge"))]
+    assert backend.requests.count("/openapi.json") == 1  # asked once
+
+
+@pytest.mark.parametrize("schema, message", [
+    ("old", "does not support idempotency keys"),
+    (404, "could not be verified"),
+    (503, "could not be verified"),
+])
+@pytest.mark.parametrize("tool, arguments", [
+    ("generate_video", {"image_path": "a.png", "prompt": "egg"}),
+    ("generate_image", {"prompt": "egg"}),
+    ("img2img", {"image_path": "a.png", "prompt": "egg"}),
+    ("upscale_image", {"image_path": "a.png"}),
+])
+def test_a_key_is_refused_without_the_guarantee(setup, schema, message, tool, arguments):
+    mod, backend, _ = setup()
+    backend.schema = schema
+
+    async def run():
+        async with Client(mod.mcp) as client:
+            await client.call_tool(tool, {**arguments, "idempotency_key": "k1"})
+
+    with pytest.raises(Exception, match=message):
+        asyncio.run(run())
+    assert backend.enqueued == [] and backend.batches == []
+    assert not [p for p in backend.requests if p.endswith(("/receipt", "/upload"))]
+
+
+def test_unreadable_schema_warns_without_url_and_is_asked_again(setup, caplog):
+    mod, backend, _ = setup()
+    backend.schema = 503
+    assert "batch-1" in _video(mod)
+    warning = next(r.getMessage() for r in caplog.records if "API schema" in r.getMessage())
+    assert "503" in warning and "invokeai.test" not in warning and "http://" not in warning
+    assert "idempotency_key" not in backend.batches[0]
+    backend.schema = "receipts"  # InvokeAI came back
+    _video(mod, idempotency_key="k1")
+    assert backend.batches[1]["idempotency_key"] == "mcp:generate_video:k1"
+
+
+def test_lost_answer_without_receipts_does_not_promise_a_safe_retry(setup):
+    mod, backend, _ = setup()
+    backend.schema, backend.lose_answer = "old", True
+    with pytest.raises(mod.ToolError, match="unknown whether the job was queued") as error:
+        _video(mod)
+    assert "check get_queue_status" in str(error.value) and "idempotency_key=" not in str(error.value)
+    assert len(backend.enqueued) == 1
+
+
+@pytest.mark.parametrize("schema", ["receipts", "old"])
+def test_too_many_receipts_is_explained(setup, schema):
+    mod, backend, _ = setup()
+    backend.schema, backend.enqueue_status = schema, 429
+    with pytest.raises(mod.ToolError, match="refusing new jobs.*Too many unacknowledged.*acknowledged"):
+        _video(mod)
+    assert backend.enqueued == [] and not [p for p in backend.requests if p.endswith("/receipt")]

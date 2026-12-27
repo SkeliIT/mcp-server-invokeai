@@ -13,6 +13,10 @@ mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
   * Show video results to clients outside InvokeAI's network: preview picture,
     include_media parameter, invokeai:// resources limited by
     INVOKEAI_MAX_INLINE_BYTES. Recommend ffmpeg for the frame preview.
+  * Keep every response within INVOKEAI_MAX_RESPONSE_BYTES (960 KiB), below
+    the MCP client's 1 MiB SSE event limit; default inline limit 512 KiB.
+  * Detect the enqueue receipt API from openapi.json; refuse idempotency_key
+    where it is missing and explain HTTP 429 from enqueue.
   * Limit one call's wait with INVOKEAI_MAX_WAIT_SECONDS (default 25), send
     MCP progress and accept an idempotency_key so a retry queues no duplicate.
   * Report slow generations as pending and add get_generation_result so

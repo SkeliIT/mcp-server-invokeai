@@ -26,4 +26,4 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 - Use `mcp-server-invokeai` or `python -m mcp_server_invokeai` over stdio.
 - If output is truncated, narrow the request. Do not retry generation blindly:
   a timeout or missing output can still leave a job/image in InvokeAI.
-  Slow GPU: long jobs are reported as pending and fetched with `get_generation_result`; one call waits at most `INVOKEAI_MAX_WAIT_SECONDS` (25 s), so repeat `get_generation_result`. Pass an `idempotency_key` to make a retry safe.
+  Slow GPU: long jobs are reported as pending and fetched with `get_generation_result`; one call waits at most `INVOKEAI_MAX_WAIT_SECONDS` (25 s), so repeat `get_generation_result`. Pass an `idempotency_key` to make a retry safe (refused if InvokeAI lacks the receipt API; then call without it and do not repeat blindly).
