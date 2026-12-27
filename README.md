@@ -116,21 +116,40 @@ pip install -e .
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
 | `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |
 | `INVOKEAI_GENERATION_TIMEOUT` | `240`                          | No     | Seconds to wait for a queued generation/upscale before reporting it as still running (see `get_generation_result`). |
+| `INVOKEAI_MAX_WAIT_SECONDS` | `25`                          | No     | Longest time one tool call waits for a job; longer `wait_seconds` and `INVOKEAI_GENERATION_TIMEOUT` are shortened to it. |
+| `INVOKEAI_MAX_INLINE_BYTES` | `8388608`                     | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
 `INVOKEAI_PASSWORD`; otherwise it must run in single-user mode or behind an
 independently authenticated local gateway. Environment proxy settings are not inherited by the API client.
 
-Requests time out after `INVOKEAI_REQUEST_TIMEOUT` (default 120) seconds; generation
-polling stops after `INVOKEAI_GENERATION_TIMEOUT` (default 240) seconds. A job that
-is still running then is **not** an error: the tool returns its `batch_id` and the
-caller fetches the image with `get_generation_result`. Keep
-`INVOKEAI_GENERATION_TIMEOUT` about 60 s below the MCP client/proxy request timeout
-(e.g. `MCP_TOOL_TIMEOUT` for Claude Code, the server's *Request timeout* in mcprack
-and the reverse proxy's `ProxyTimeout`), otherwise the gateway answers `HTTP 502`
-before the server can report the pending job. Invalid values are logged and
-replaced by the default.
+### Waiting, progress and safe retries
+
+Requests time out after `INVOKEAI_REQUEST_TIMEOUT` (default 120) seconds. A proxy or
+client between you and this server may cut a silent request off much sooner, and the
+server cannot know that limit, so **one tool call waits at most
+`INVOKEAI_MAX_WAIT_SECONDS` (default 25)**. This applies to `get_generation_result`
+(`wait_seconds` is shortened, not rejected) and to `generate_image`, `img2img` and
+`upscale_image`. A job still running then is **not** an error: the tool returns its
+`batch_id` and the caller repeats `get_generation_result`. Do not queue it again.
+Raise the cap only if every proxy and client on the way allows it. The batch status
+is polled once per 2 seconds.
+
+If the client sends a `progressToken`, `notifications/progress` is sent at most once
+per 5 seconds while waiting, with the elapsed time and, for a running job, the
+denoising step InvokeAI reports. A proxy that does not forward notifications hides them.
+
+The four generating tools accept an optional `idempotency_key` (up to 128 letters,
+digits, `_`, `.`, `-`). A repeated call with the same key uploads and queues nothing:
+`generate_video` returns the existing `batch_id` with its state, the image tools
+return the image or the pending `batch_id`. The other arguments are not compared,
+so use a new key for a new job, including a retry of a failed or canceled one. Keys
+are scoped to the tool and the InvokeAI account. They are stored by InvokeAI in its
+queue database (receipts, kept about 7 days), so they survive a restart of this
+server. This uses the `enqueue_batch/receipt` API of InvokeAI 7; an InvokeAI
+without it does not deduplicate. Without a key, the server makes one internally
+and, if the answer to an enqueue is lost, checks whether the job was queued.
 
 While InvokeAI runs a large video job its API can be slow, and if the host runs
 out of memory the service is killed and restarted. The errors tell these apart:
@@ -138,15 +157,16 @@ out of memory the service is killed and restarted. The errors tell these apart:
 *API is busy* (connected, no answer within `INVOKEAI_REQUEST_TIMEOUT`) and
 *connection broke*. Polling retries all of them until its wait budget is used up,
 then reports the `batch_id` as state unknown. InvokeAI cancels running jobs when
-it restarts; such a batch is reported as canceled. In mcprack, a `wait_seconds`
-of up to 300 needs the server's *Request timeout* above that value (the default
-for a server without one is 10 s, 25 s inside an aggregate).
+it restarts; such a batch is reported as canceled. In mcprack, set the server's
+*Request timeout* above `INVOKEAI_MAX_WAIT_SECONDS` plus the time to upload and
+download images (the default for a server without one is 10 s, 25 s inside an
+aggregate).
 
 API responses larger than 2 MiB fail explicitly, and tool text is capped at
 16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
 50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,
 and identifiers to letters, digits, underscores, hyphens and dots.
-Existing tool names and parameter names/defaults are unchanged.
+Existing tool and parameter names are unchanged; `wait_seconds` now defaults to the wait cap.
 
 `server.json` is the canonical registry/catalog metadata, installed at
 `/usr/share/mcp-server-invokeai/server.json`. `lhm.plugin.json` is retained for
@@ -226,6 +246,7 @@ Queue a short video that animates a start image (Wan 2.2 A14B image-to-video) an
 return its `batch_id` at once; fetch the result with `get_generation_result`.
 `image_path` is the name of an image in InvokeAI or a file on the server;
 `prompt` describes the movement. Defaults: 832×480, 33 frames at 16 fps, 4 steps.
+`include_media` is described under [Getting the results to the client](#getting-the-results-to-the-client).
 
 InvokeAI needs the Wan 2.2 I2V high and low noise models, both step-distilled
 LoRAs, the Wan VAE and the UMT5 encoder. The returned video URL requires an
@@ -333,14 +354,55 @@ Check InvokeAI processing queue status.
 
 #### `get_generation_result`
 
-Wait for and fetch the image of a generation that `generate_image`, `img2img` or
-`upscale_image` reported as still running. Returns the image when finished, or the
-current progress while it is still pending (call again).
+Wait for and fetch the result of `generate_video`, or of an image generation
+reported as still running. While it is pending, call again.
 
 **Parameters:**
 
-- `batch_id` (string, required): Batch ID returned by the pending generation
-- `wait_seconds` (integer, optional, default: 120, 0-300): Seconds to wait; `0` only checks
+- `batch_id` (string, required): Batch ID returned by the generation
+- `wait_seconds` (integer, optional): Seconds to wait, `0` only checks; at most `INVOKEAI_MAX_WAIT_SECONDS` (25)
+- `include_media` (`preview` | `inline` | `none`, default `preview`): see below
+
+## Getting the results to the client
+
+The URLs in tool answers point into InvokeAI's own network and need an InvokeAI
+sign-in; a remote or cloud client cannot open them. The server therefore
+downloads files itself, with its own sign-in, and passes them over MCP.
+Credentials and tokens never appear in answers, URLs or logs.
+
+`include_media` (`get_generation_result`, and `generate_video` when a repeated
+`idempotency_key` finds the video finished):
+
+| Value | A finished video returns |
+| ----- | ------------------------ |
+| `preview` (default) | text, a preview picture (JPEG, at most 768 px) and a `resource_link` |
+| `inline` | the same plus the whole MP4 as an embedded resource, if it fits the limit |
+| `none` | text only |
+
+For an image, `preview` and `inline` both return the usual downscaled image and
+a `resource_link`; `none` returns text only. `generate_image`, `img2img` and
+`upscale_image` always return the image and the link.
+
+**Video preview.** With `ffmpeg` installed (Debian: `Recommends`) it is a 2×2
+grid of frames from the start to the end of the video, so movement is visible.
+Without it the server falls back to InvokeAI's thumbnail, a single frame, and
+says so. If neither works, the answer says why and the call still succeeds.
+
+**Resources.** `invokeai://videos/{video_name}` and
+`invokeai://images/{image_name}` (resource templates) return the full file
+through `resources/read`, without generating anything again.
+
+**Size limits.** `inline` and `resources/read` refuse files over
+`INVOKEAI_MAX_INLINE_BYTES` (8 MiB). base64 adds about a third, so the default
+stays under mcprack's relay limit `PROXY_MAX_RESPONSE_BYTES` (16 MiB). Keep
+about `INVOKEAI_MAX_INLINE_BYTES × 1.34` plus 1 MiB below the relay's limit when
+raising either. Some clients have lower limits of their own, for instance 1 MiB
+per server-sent event, and may reject a large `inline` answer. Use `inline`
+only when needed: a client may put the base64 text into the model's context.
+
+**mcprack.** Resources work through the address of the single server. The
+aggregated endpoint renames resource URIs, so a `resource_link` from a tool
+may not resolve there.
 
 ## Model Requirements
 

@@ -16,6 +16,7 @@ Depends: ${misc:Depends}, ${python3:Depends},
  python3-pydantic (>= 2),
  python3-httpx (>= 0.24.0),
  python3-pil,
+Recommends: ffmpeg,
 Provides: invokeai-mcp-server, python3-invokeai-mcp-server
 Replaces: invokeai-mcp-server (<< 1.0.2~), python3-invokeai-mcp-server (<< 1.0.2~)
 Breaks: invokeai-mcp-server (<< 1.0.2~), python3-invokeai-mcp-server (<< 1.0.2~)

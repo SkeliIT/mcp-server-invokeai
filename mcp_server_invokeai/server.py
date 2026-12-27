@@ -13,6 +13,7 @@ import logging
 import os
 import uuid
 import random
+import re
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
@@ -21,9 +22,14 @@ from urllib.parse import quote, urljoin, urlsplit
 import httpx
 from PIL import Image
 from fastmcp import FastMCP
-from fastmcp.exceptions import ToolError
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from fastmcp.exceptions import ResourceError, ToolError
+from fastmcp.server.dependencies import get_context
+from mcp.types import (
+    BlobResourceContents, EmbeddedResource, ImageContent, ResourceLink, TextContent, ToolAnnotations,
+)
 from pydantic import Field
+
+from mcp_server_invokeai import media
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -59,6 +65,31 @@ REQUEST_TIMEOUT = _positive_seconds(
 GENERATION_TIMEOUT = _positive_seconds(
     "INVOKEAI_GENERATION_TIMEOUT", os.environ.get("INVOKEAI_GENERATION_TIMEOUT"), 240.0,
 )
+# How long one tool call may wait. Proxies and clients between the caller and this
+# server cut silent requests off at limits the server cannot know, so stay short.
+MAX_WAIT_SECONDS = _positive_seconds(
+    "INVOKEAI_MAX_WAIT_SECONDS", os.environ.get("INVOKEAI_MAX_WAIT_SECONDS"), 25.0,
+)
+
+
+def _byte_limit(name: str, raw: str | None, default: int) -> int:
+    """Parse a byte count read from the environment (0 switches the transfer off)."""
+    raw = (raw or "").strip()
+    if not raw:
+        return default
+    if not raw.isdecimal():
+        logger.warning("%s must be a whole number of bytes; using %d", name, default)
+        return default
+    return int(raw)
+
+
+# Largest file sent whole (before base64, which adds a third). The default leaves room
+# under mcprack's PROXY_MAX_RESPONSE_BYTES (16 MiB) for base64 and the preview.
+MAX_INLINE_BYTES = _byte_limit(
+    "INVOKEAI_MAX_INLINE_BYTES", os.environ.get("INVOKEAI_MAX_INLINE_BYTES"), 8 * 1024 * 1024,
+)
+POLL_SECONDS = 2.0  # never ask InvokeAI about a batch more often than this
+PROGRESS_SECONDS = 5.0  # nor send MCP progress more often than this
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -69,6 +100,7 @@ MAX_IMAGE_BYTES = 100 * 1024 * 1024
 # Clients cap one server-sent event at 1 MiB; base64 adds a third on top of this.
 MAX_INLINE_IMAGE_BYTES = 512 * 1024
 MAX_PREVIEW_SIDE = 1024
+MAX_VIDEO_PREVIEW_SIDE = 768
 MAX_OUTPUT_CHARS = 16000
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
 
@@ -187,6 +219,14 @@ async def _error_detail(response: httpx.Response) -> str:
     return str(detail)[:MAX_ERROR_CHARS]
 
 
+class InvokeAIHTTPError(ToolError):
+    """InvokeAI answered with an error status."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class InvokeAIUnavailable(ToolError):
     """InvokeAI gave no usable answer; the request may succeed later."""
 
@@ -215,10 +255,13 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
         async with get_client().stream(method, path, **kwargs) as response:
             if not response.is_success:
                 detail = await _error_detail(response)
-                raise ToolError(
+                raise InvokeAIHTTPError(
                     f"InvokeAI returned HTTP {response.status_code}{f': {detail}' if detail else ''}. "
-                    "Check the selected image/model/queue and the InvokeAI service configuration."
+                    "Check the selected image/model/queue and the InvokeAI service configuration.",
+                    response.status_code,
                 )
+            if response.status_code == 204:
+                return httpx.Response(204, request=response.request)
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
@@ -236,12 +279,12 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
         raise _transport_error(exc) from None
 
 
-def _preview(data: bytes) -> bytes:
+def _preview(data: bytes, max_side: int = MAX_PREVIEW_SIDE) -> bytes:
     """A downscaled JPEG copy of an image, small enough for the tool result."""
     try:
         with Image.open(io.BytesIO(data)) as source:
             image = source.convert("RGBA")
-        image.thumbnail((MAX_PREVIEW_SIDE, MAX_PREVIEW_SIDE))
+        image.thumbnail((max_side, max_side))
         flat = Image.new("RGB", image.size, "white")  # JPEG has no transparency
         flat.paste(image, mask=image)
         while True:
@@ -254,25 +297,151 @@ def _preview(data: bytes) -> bytes:
         raise ToolError("Cannot make a preview of the generated image; open its URL instead.") from None
 
 
-async def _image_content(image_name: str) -> ImageContent:
-    """Return a preview of the output so the MCP client need not reach InvokeAI."""
+class MediaTooLarge(ToolError):
+    """A download stopped at its size limit; `size` is None when InvokeAI did not declare it."""
+
+    def __init__(self, what: str, size: Optional[int] = None):
+        super().__init__(f"The {what} is too large to transfer; open its URL instead.")
+        self.size = size
+
+
+async def _download(path: str, limit: int, what: str) -> bytes:
+    """Fetch a file with this server's own sign-in, reading at most `limit` bytes."""
     try:
-        async with get_client().stream(
-            "GET", f"/api/v1/images/i/{quote(image_name, safe='')}/full"
-        ) as response:
+        async with get_client().stream("GET", path) as response:
             if not response.is_success:
-                raise ToolError(f"InvokeAI returned HTTP {response.status_code} while downloading the image.")
+                raise ToolError(f"InvokeAI returned HTTP {response.status_code} while downloading the {what}.")
+            declared = response.headers.get("content-length", "")
+            if declared.isdecimal() and int(declared) > limit:
+                raise MediaTooLarge(what, int(declared))
             body = bytearray()
             async for chunk in response.aiter_bytes():
-                if len(body) + len(chunk) > MAX_IMAGE_BYTES:
-                    raise ToolError("Generated image is too large to preview; open its URL instead.")
+                if len(body) + len(chunk) > limit:
+                    raise MediaTooLarge(what)
                 body.extend(chunk)
     except httpx.HTTPError:
-        raise ToolError("Cannot download the generated image from InvokeAI.") from None
+        raise ToolError(f"Cannot download the {what} from InvokeAI.") from None
     if not body:
-        raise ToolError("InvokeAI returned an empty generated image.")
-    preview = await asyncio.to_thread(_preview, bytes(body))
-    return ImageContent(data=base64.b64encode(preview).decode("ascii"), mimeType="image/jpeg")
+        raise ToolError(f"InvokeAI returned an empty {what}.")
+    return bytes(body)
+
+
+def _file_path(kind: str, name: str, part: str = "full") -> str:
+    return f"/api/v1/{kind}/i/{quote(name, safe='')}/{part}"
+
+
+def _jpeg_content(data: bytes) -> ImageContent:
+    return ImageContent(type="image", data=base64.b64encode(data).decode("ascii"), mimeType="image/jpeg")
+
+
+async def _image_content(image_name: str) -> ImageContent:
+    """Return a preview of the output so the MCP client need not reach InvokeAI."""
+    data = await _download(_file_path("images", image_name), MAX_IMAGE_BYTES, "generated image")
+    return _jpeg_content(await asyncio.to_thread(_preview, data))
+
+
+def _resource_link(kind: str, name: str, mime_type: str, size: Optional[int] = None) -> ResourceLink:
+    return ResourceLink(
+        type="resource_link", uri=f"invokeai://{kind}/{quote(name, safe='')}", name=name,
+        mimeType=mime_type, size=size,
+        description="Read this resource to fetch the file through the MCP server.",
+    )
+
+
+async def _video_preview(video_name: str, video: Optional[bytes], num_frames: Any,
+                         no_video: str) -> tuple[Optional[ImageContent], str]:
+    """(preview, note). Frames showing the motion if possible, else InvokeAI's thumbnail. Never raises."""
+    reason = no_video
+    try:
+        if video is not None:
+            grid = await asyncio.to_thread(media.frame_grid, video, num_frames)
+            data = await asyncio.to_thread(_preview, grid, MAX_VIDEO_PREVIEW_SIDE)
+            return _jpeg_content(data), (
+                "Preview: frames from the start to the end of the video, left to right, top to bottom."
+            )
+    except (media.FrameError, ToolError) as exc:
+        reason = str(exc)
+    except Exception as exc:  # a preview must not cost the caller the result
+        logger.warning("Frame preview failed: %s", type(exc).__name__)
+        reason = "the frames could not be processed"
+    try:
+        thumbnail = await _download(_file_path("videos", video_name, "thumbnail"), MAX_IMAGE_BYTES, "thumbnail")
+        data = await asyncio.to_thread(_preview, thumbnail, MAX_VIDEO_PREVIEW_SIDE)
+    except Exception as exc:
+        logger.warning("Video thumbnail unavailable: %s", type(exc).__name__)
+        return None, f"No preview: {reason}, and InvokeAI's thumbnail is unavailable."
+    return _jpeg_content(data), (
+        f"Preview: InvokeAI's thumbnail, a single frame that does not show the motion ({reason})."
+    )
+
+
+async def _video_size(video_name: str) -> Optional[int]:
+    try:
+        response = await _request("GET", f"/api/v1/videos/i/{quote(video_name, safe='')}")
+        size = response.json().get("file_size_bytes")
+    except (ToolError, ValueError, AttributeError):
+        return None
+    return size if isinstance(size, int) else None
+
+
+async def _video_result(batch_id: str, output: dict, include_media: str) -> list:
+    video_name = output["video"]["video_name"]
+    video_url = urljoin(INVOKEAI_BASE_URL, _file_path("videos", video_name))
+    text = (
+        f"Video generated successfully!\n\nBatch ID: {batch_id}\nVideo Name: {video_name}\n"
+        f"Size: {output.get('width')}x{output.get('height')}, {output.get('num_frames')} frames\n\n"
+        f"Video URL (internal network only, needs an InvokeAI sign-in): {video_url}"
+    )
+    if include_media == "none":
+        return [TextContent(type="text", text=_bounded_output(text))]
+
+    inline = include_media == "inline"
+    video, size, problem = None, None, ""
+    frames_possible = media.ffmpeg_path() is not None
+    if frames_possible or inline:
+        limit = max(MAX_IMAGE_BYTES, MAX_INLINE_BYTES) if frames_possible else MAX_INLINE_BYTES
+        try:
+            video = await _download(_file_path("videos", video_name), limit, "video")
+            size = len(video)
+        except MediaTooLarge as exc:
+            size, problem = exc.size, str(exc)
+        except ToolError as exc:
+            problem = str(exc)
+    preview, note = await _video_preview(
+        video_name, video if frames_possible else None, output.get("num_frames"),
+        problem or "ffmpeg is not installed",
+    )
+    notes = [note]
+    if size is None:
+        size = await _video_size(video_name)
+
+    embedded = None
+    too_large = size is not None and size > MAX_INLINE_BYTES
+    if inline and video is not None and not too_large:
+        embedded = EmbeddedResource(type="resource", resource=BlobResourceContents(
+            uri=f"invokeai://videos/{quote(video_name, safe='')}", mimeType="video/mp4",
+            blob=base64.b64encode(video).decode("ascii"),
+        ))
+    elif inline:
+        if too_large or (video is None and "too large" in problem):
+            measured = f"{size} bytes" if size is not None else "size unknown"
+            notes.append(
+                f"The video is too large for inline transfer ({measured}, limit INVOKEAI_MAX_INLINE_BYTES="
+                f"{MAX_INLINE_BYTES}), so it was not included; resources/read has the same limit."
+            )
+        else:
+            notes.append(f"The video was not included: {problem}")
+    elif size is not None:
+        notes.append(
+            f"The video has {size} bytes; "
+            + (f"that is over the {MAX_INLINE_BYTES}-byte limit for transfer through this server."
+               if too_large else "read the linked resource to fetch it.")
+        )
+
+    content = [TextContent(type="text", text=_bounded_output("\n\n".join([text, *notes])))]
+    content += [block for block in (preview, embedded) if block is not None]
+    content.append(_resource_link("videos", video_name, "video/mp4", size))
+    return content
 
 
 def _bounded_output(text: str) -> str:
@@ -282,22 +451,82 @@ def _bounded_output(text: str) -> str:
     return text
 
 
-async def enqueue_graph(graph: dict, queue_id: str = DEFAULT_QUEUE_ID) -> dict:
-    """Enqueue a graph for processing."""
-    batch = {
-        "batch": {
-            "graph": graph,
-            "runs": 1,
-            "data": None
-        }
-    }
+# batch_id -> queue item id, to match denoising previews without searching the queue
+_ITEM_IDS: dict[str, int] = {}
 
-    response = await _request("POST",
-        f"/api/v1/queue/{queue_id}/enqueue_batch",
-        json=batch
-    )
-    response.raise_for_status()
-    return response.json()
+
+def _remember_item(batch_id: str, item_ids: Any) -> None:
+    if isinstance(item_ids, list) and item_ids:
+        _ITEM_IDS[batch_id] = item_ids[0]
+        while len(_ITEM_IDS) > 100:
+            del _ITEM_IDS[next(iter(_ITEM_IDS))]
+
+
+def _queue_key(tool: str, idempotency_key: str) -> str:
+    """The key as InvokeAI stores it; scoped by tool so one key cannot mix two kinds of job."""
+    return f"mcp:{tool}:{idempotency_key}"
+
+
+async def _queued_batch(key: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[str]:
+    """The batch InvokeAI already accepted under this key, or None.
+
+    InvokeAI keeps the receipt in its database (7 days after it is acknowledged), so this
+    survives a restart of the MCP server.
+    """
+    try:
+        response = await _request(
+            "GET", f"/api/v1/queue/{queue_id}/enqueue_batch/receipt", params={"idempotency_key": key},
+        )
+    except InvokeAIHTTPError as exc:
+        if exc.status_code == 404:
+            return None
+        raise
+    receipt = response.json()
+    _remember_item(receipt["batch_id"], receipt.get("item_ids"))
+    return receipt["batch_id"]
+
+
+async def _lookup(tool: str, idempotency_key: Optional[str]) -> Optional[str]:
+    """Ask before building the job: a repeat must not upload or queue anything again."""
+    if not idempotency_key:
+        return None
+    return await _queued_batch(_queue_key(tool, idempotency_key))
+
+
+async def enqueue_graph(graph: dict, tool: str, idempotency_key: Optional[str] = None,
+                        queue_id: str = DEFAULT_QUEUE_ID) -> str:
+    """Enqueue a graph and return its batch_id, never queuing one key twice."""
+    # Without a caller's key, make one: it settles whether a lost answer had queued the job.
+    idempotency_key = idempotency_key or uuid.uuid4().hex
+    key = _queue_key(tool, idempotency_key)
+    batch = {"batch": {"graph": graph, "runs": 1, "data": None, "idempotency_key": key}}
+    try:
+        response = await _request("POST", f"/api/v1/queue/{queue_id}/enqueue_batch", json=batch)
+    except ToolError as exc:
+        # A lost answer, or a concurrent call with the same key (HTTP 409).
+        try:
+            existing = await _queued_batch(key, queue_id)
+        except ToolError:
+            existing = None
+        if existing:
+            return existing
+        if not isinstance(exc, InvokeAIUnavailable):
+            raise
+        raise InvokeAIUnavailable(
+            f"{exc} It is unknown whether the job was queued, so there is no batch_id. To retry, call {tool} "
+            f"again with idempotency_key=\"{idempotency_key}\" and the same arguments; that cannot queue it twice."
+        ) from None
+    result = response.json()
+    batch_id = result["batch"]["batch_id"]
+    _remember_item(batch_id, result.get("item_ids"))
+    try:
+        # Lets InvokeAI collect the receipt after its retention period.
+        await _request(
+            "POST", f"/api/v1/queue/{queue_id}/enqueue_batch/acknowledge", json={"idempotency_key": key},
+        )
+    except ToolError:
+        logger.warning("InvokeAI did not acknowledge the enqueue receipt; idempotency keys may not work")
+    return batch_id
 
 
 async def _batch_item(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[dict]:
@@ -367,37 +596,78 @@ def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
         text=(
             f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
             f"Batch ID: {exc.batch_id}\n\n"
-            f"Call get_generation_result with batch_id=\"{exc.batch_id}\" to wait for and fetch the result. "
-            "Do not start a new generation."
+            f"The job is running: call get_generation_result with batch_id=\"{exc.batch_id}\" again to wait for "
+            "and fetch the result. Do not queue it again."
         ),
     )]
 
 
-async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
-    """Wait for a batch to complete and return its output image.
+def _progress_context():
+    """The FastMCP context when the client asked for progress (sent a progressToken), else None."""
+    try:
+        context = get_context()
+        request = context.request_context
+        meta = getattr(request, "_srctx", request).meta
+    except (RuntimeError, LookupError, AttributeError, ValueError):
+        return None
+    if isinstance(meta, dict):
+        token = meta.get("progress_token", meta.get("progressToken"))
+    else:
+        token = getattr(meta, "progressToken", None)
+    return None if token is None else context
 
-    Raises GenerationPending (not an error) when the wait budget is used up while the
-    batch is still queued or running; the batch itself keeps running in InvokeAI.
+
+async def _denoising_step(batch_id: str, queue_id: str) -> str:
+    """What InvokeAI is doing on this batch right now, or "" when it does not say."""
+    try:
+        item_id = _ITEM_IDS.get(batch_id)
+        if item_id is None:
+            item = await _batch_item(batch_id, queue_id)
+            if item is None:
+                return ""
+            _remember_item(batch_id, [item.get("item_id")])
+            item_id = item.get("item_id")
+        previews = (await _request("GET", f"/api/v1/queue/{queue_id}/previews", timeout=5)).json()
+        for preview in previews:
+            if preview.get("item_id") == item_id:
+                percentage = preview.get("percentage")
+                done = f" {percentage:.0%}" if isinstance(percentage, (int, float)) else ""
+                return f"{str(preview.get('message', ''))[:100]}{done}"
+    except (ToolError, ValueError, TypeError, AttributeError):
+        pass
+    return ""
+
+
+async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
+    """Wait for a batch to complete and return its output.
+
+    The wait never exceeds MAX_WAIT_SECONDS. Raises GenerationPending (not an error) when it
+    is used up while the batch is still queued or running; the batch keeps running in InvokeAI.
     """
     if timeout is None:
         timeout = GENERATION_TIMEOUT
+    timeout = min(timeout, MAX_WAIT_SECONDS)
     loop = asyncio.get_running_loop()
     start_time = loop.time()
+    context = _progress_context()
+    reported = None
+    unknown = f"The state of batch_id {batch_id} is unknown; do not queue it again, call get_generation_result later."
 
     while True:
-        # Get batch status
+        # A hung API must not stretch the call far beyond the wait budget.
+        request_timeout = min(REQUEST_TIMEOUT, max(5.0, timeout - (loop.time() - start_time)))
         try:
-            response = await _request("GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status")
+            response = await _request(
+                "GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status", timeout=request_timeout,
+            )
         except InvokeAIUnavailable as exc:
             # A busy or restarting InvokeAI is worth waiting for within the budget.
-            if loop.time() - start_time + 1 > timeout:
-                raise InvokeAIUnavailable(
-                    f"{exc} The state of batch_id {batch_id} is unknown; do not queue it again, "
-                    "call get_generation_result later."
-                ) from None
-            await asyncio.sleep(1)
+            if loop.time() - start_time + POLL_SECONDS > timeout:
+                raise InvokeAIUnavailable(f"{exc} {unknown}") from None
+            await asyncio.sleep(POLL_SECONDS)
             continue
-        response.raise_for_status()
+        except ToolError as exc:
+            raise ToolError(f"{exc} {unknown}") from None
         status_data = response.json()
 
         # Check for failures
@@ -405,35 +675,55 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
         if failed_count > 0:
             reason = await _batch_failure(batch_id, queue_id)
             raise ToolError(
-                f"Generation failed with {failed_count} failed item(s). "
+                f"Generation failed with {failed_count} failed item(s) in batch_id {batch_id}. "
                 f"{f'InvokeAI reports {reason}. ' if reason else ''}"
-                "Check the InvokeAI logs for model or GPU errors."
+                "Check the InvokeAI logs for model or GPU errors. Queue it again only after fixing the cause, "
+                "with a new idempotency_key."
             )
 
         if status_data.get("canceled", 0) > 0:
             raise ToolError(
                 f"Batch {batch_id} was canceled and will produce no output. InvokeAI also cancels "
-                "running jobs when it restarts (for example after running out of memory)."
+                "running jobs when it restarts (for example after running out of memory). "
+                "Queue it again only if you still want the result, with a new idempotency_key."
             )
 
         # Check completion
         completed = status_data.get("completed", 0)
         total = status_data.get("total", 0)
 
-        if completed == total and total > 0:
+        if total == 0:
+            raise ToolError(
+                f"InvokeAI has no queue item for batch_id {batch_id}: the ID is wrong, the queue was cleared, or "
+                "it belongs to another account. Its state is unknown; check the InvokeAI gallery before "
+                "queuing the job again."
+            )
+
+        if completed == total:
             output = await _batch_output(batch_id, queue_id)
             if output is not None:
                 node_id = "save_video" if output["type"] == "video_output" else "save_image"
                 return {"batch_id": batch_id, "status": "completed", "result": {"outputs": {node_id: output}}}
-            raise ToolError("The batch completed without an identifiable output; inspect the InvokeAI queue item.")
+            raise ToolError(
+                f"Batch {batch_id} completed without an identifiable output; inspect the InvokeAI queue item "
+                "or gallery. Do not queue it again before that."
+            )
 
         # Out of budget: the job is still running, so say so instead of failing.
         elapsed = loop.time() - start_time
-        if elapsed + 1 > timeout:
+        if elapsed + POLL_SECONDS > timeout:
             raise GenerationPending(batch_id, round(elapsed), status_data)
 
+        if context is not None and (reported is None or loop.time() - reported >= PROGRESS_SECONDS):
+            reported = loop.time()
+            state = "running" if status_data.get("in_progress") else "queued"
+            step = await _denoising_step(batch_id, queue_id) if state == "running" else ""
+            await context.report_progress(
+                elapsed, timeout, f"Batch {batch_id} {state}{f': {step}' if step else ''}, waited {elapsed:.0f} s",
+            )
+
         # Wait before checking again
-        await asyncio.sleep(1)
+        await asyncio.sleep(POLL_SECONDS)
 
 
 async def get_image_url(image_name: str) -> str:
@@ -1060,7 +1350,7 @@ async def create_img2img_graph(
     return graph
 
 
-async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str:
+async def upscale_image(image_name: str, model_key: Optional[str] = None, idempotency_key: Optional[str] = None) -> str:
     """Upscale an image using Spandrel image-to-image models."""
     client = get_client()
 
@@ -1123,8 +1413,7 @@ async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str
     }
 
     # Enqueue and wait for completion
-    result = await enqueue_graph(graph)
-    batch_id = result["batch"]["batch_id"]
+    batch_id = await enqueue_graph(graph, "upscale_image", idempotency_key)
     completed = await wait_for_completion(batch_id)
 
     # Extract image name from result
@@ -1137,6 +1426,15 @@ async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str
     raise ToolError("Upscaling failed: no output image found")
 
 
+IncludeMedia = Annotated[Literal["preview", "inline", "none"], Field(
+    description=(
+        "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) "
+        "and a resource link. inline: also the whole video as an embedded resource, only up to "
+        f"{MAX_INLINE_BYTES} bytes - it can cost the model many tokens. none: text only."
+    ),
+)]
+
+
 Scheduler = Literal["euler","euler_k","lms","ddim","ddpm","deis","pndm","heun","dpm_2","dpm_2_a","dpmpp_2s","dpmpp_2m","dpmpp_2m_k","dpmpp_sde","dpmpp_sde_k","unipc","lcm"]
 
 
@@ -1144,11 +1442,23 @@ def _view_url(image_name: str) -> str:
     return urljoin(INVOKEAI_BASE_URL, f"/api/v1/images/i/{quote(image_name, safe='')}/full")
 
 
-async def _run_graph(graph: dict) -> tuple[str, Optional[str]]:
+IdempotencyKey = Annotated[Optional[str], Field(
+    description=(
+        "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the "
+        "batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+    ),
+    min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN,
+)]
+
+
+async def _run_graph(graph: dict, tool: str, idempotency_key: Optional[str] = None) -> tuple[str, Optional[str]]:
     """Enqueue a graph, wait for it and return (batch_id, output image name)."""
-    result = await enqueue_graph(graph)
-    batch_id = result["batch"]["batch_id"]
+    batch_id = await enqueue_graph(graph, tool, idempotency_key)
     logger.info(f"Enqueued batch {batch_id}, waiting for completion...")
+    return await _wait_for_image(batch_id)
+
+
+async def _wait_for_image(batch_id: str) -> tuple[str, str]:
     completed = await wait_for_completion(batch_id)
     for output in completed.get("result", {}).get("outputs", {}).values():
         if output.get("type") == "image_output":
@@ -1237,7 +1547,12 @@ async def generate_video(
     fps: Annotated[int, Field(description="Frames per second", ge=8, le=30)] = 16,
     steps: Annotated[int, Field(description="Denoising steps (the installed LoRA is made for 4)", ge=2, le=20)] = 4,
     seed: Annotated[Optional[int], Field(description="Random seed for reproducibility (optional)", ge=0, le=4294967295)] = None,
-) -> str:
+    idempotency_key: IdempotencyKey = None,
+    include_media: IncludeMedia = "preview",
+) -> str | list:
+    existing = await _lookup("generate_video", idempotency_key)
+    if existing:
+        return await _existing_video(existing, include_media)
     if (num_frames - 1) % 4:
         raise ToolError("num_frames must be 4n+1, for example 17, 33, 49, 65 or 81.")
     logger.info("Queuing a video")
@@ -1245,12 +1560,28 @@ async def generate_video(
         await _resolve_image(image_path), prompt, width, height, num_frames, steps,
         random.randrange(2**32) if seed is None else seed, fps,
     )
-    batch_id = (await enqueue_graph(graph))["batch"]["batch_id"]
+    batch_id = await enqueue_graph(graph, "generate_video", idempotency_key)
     return (
         f"Video generation queued. It usually takes many minutes.\n\nBatch ID: {batch_id}\n\n"
         f"Call get_generation_result with batch_id=\"{batch_id}\" to check for the video. "
         "Do not queue it again."
     )
+
+
+async def _existing_video(batch_id: str, include_media: str = "preview") -> str | list:
+    """Answer a repeated generate_video with the state of the batch queued the first time."""
+    head = f"Nothing new was queued: this idempotency_key already belongs to batch_id {batch_id}.\n\n"
+    try:
+        completed = await wait_for_completion(batch_id, timeout=0)
+    except GenerationPending as pending:
+        return head + _pending_result(pending)[0].text
+    except ToolError as exc:
+        return head + str(exc)
+    for output in completed.get("result", {}).get("outputs", {}).values():
+        if output.get("type") == "video_output":
+            return [TextContent(type="text", text=head.strip()),
+                    *await _video_result(batch_id, output, include_media)]
+    return head + f"It has completed: call get_generation_result with batch_id=\"{batch_id}\" for the result."
 
 
 @mcp.tool(
@@ -1291,14 +1622,24 @@ async def list_models_tool(
     title="Get Generation Result",
     description=(
         "Wait for and fetch the result of a video queued by generate_video, or of an image that generate_image, "
-        "img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending."
+        "img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending. "
+        f"One call waits at most {MAX_WAIT_SECONDS:g} s. A finished video comes with a preview picture and a "
+        "resource link; see include_media."
     ),
     annotations=READ_ONLY_ANNOTATIONS,
+    output_schema=None,  # no structured copy of the base64 media
 )
 async def get_generation_result(
     batch_id: Annotated[str, Field(description="Batch ID returned by a generation that was still running", min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN)],
-    wait_seconds: Annotated[int, Field(description="Seconds to wait for the job to finish (0 = just check)", ge=0, le=300)] = 120,
-) -> list[TextContent | ImageContent]:
+    wait_seconds: Annotated[int, Field(
+        description=(
+            f"Seconds to wait for the job to finish (0 = just check). At most {MAX_WAIT_SECONDS:g}; "
+            "longer values are shortened. Call again while the job is running."
+        ),
+        ge=0, json_schema_extra={"maximum": int(MAX_WAIT_SECONDS)},  # advertised, clipped rather than rejected
+    )] = int(MAX_WAIT_SECONDS),
+    include_media: IncludeMedia = "preview",
+) -> list:
     # Only the 50 newest queue items are searched for the output image, so fetch results soon after completion.
     try:
         completed = await wait_for_completion(batch_id, timeout=wait_seconds)
@@ -1306,26 +1647,22 @@ async def get_generation_result(
         return _pending_result(pending)
     for output in completed.get("result", {}).get("outputs", {}).values():
         if output.get("type") == "video_output":
-            video_name = output["video"]["video_name"]
-            video_url = urljoin(INVOKEAI_BASE_URL, f"/api/v1/videos/i/{quote(video_name, safe='')}/full")
-            return [TextContent(type="text", text=_bounded_output(
-                f"Video generated successfully!\n\nBatch ID: {batch_id}\nVideo Name: {video_name}\n"
-                f"Size: {output.get('width')}x{output.get('height')}, {output.get('num_frames')} frames\n\n"
-                f"Video URL (needs an InvokeAI sign-in): {video_url}"
-            ))]
+            return await _video_result(batch_id, output, include_media)
         if output.get("type") == "image_output":
             image_name = output["image"]["image_name"]
             image_url = await get_image_url(image_name)
-            return [
+            content = [
                 TextContent(
                     type="text",
                     text=_bounded_output(
                         f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\n"
-                        f"Image URL: {image_url}\n\nYou can view the image at: {_view_url(image_name)}"
+                        f"Image URL (internal network only): {image_url}\n\nYou can view the image at (internal network only): {_view_url(image_name)}"
                     ),
                 ),
-                await _image_content(image_name),
             ]
+            if include_media != "none":
+                content += [await _image_content(image_name), _resource_link("images", image_name, "image/png")]
+            return content
     raise ToolError("InvokeAI completed the batch without an output image; inspect the queue item.")
 
 
@@ -1342,7 +1679,11 @@ async def generate_image(
     lora_key: Annotated[Optional[str], Field(description="LoRA model identifier (optional, for fine-tuned style control)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
+    idempotency_key: IdempotencyKey = None,
 ) -> list[TextContent | ImageContent]:
+    existing = await _lookup("generate_image", idempotency_key)
+    if existing:
+        return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Generating an image")
     graph = await create_text2img_graph(
         prompt=prompt, negative_prompt=negative_prompt, model_key=model_key,
@@ -1351,7 +1692,7 @@ async def generate_image(
         scheduler=scheduler, seed=seed,
     )
     try:
-        batch_id, image_name = await _run_graph(graph)
+        batch_id, image_name = await _run_graph(graph, "generate_image", idempotency_key)
     except GenerationPending as pending:
         return _pending_result(pending)
     if image_name is None:
@@ -1361,11 +1702,12 @@ async def generate_image(
         TextContent(
             type="text",
             text=_bounded_output(
-                f"Image generated successfully!\n\nImage Name: {image_name}\nImage URL: {image_url}\n\n"
-                f"You can view the image at: {_view_url(image_name)}"
+                f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\nImage URL (internal network only): {image_url}\n\n"
+                f"You can view the image at (internal network only): {_view_url(image_name)}"
             ),
         ),
         await _image_content(image_name),
+        _resource_link("images", image_name, "image/png"),
     ]
 
 
@@ -1382,7 +1724,11 @@ async def img2img(
     lora_key: Annotated[Optional[str], Field(description="LoRA model identifier (optional, for fine-tuned style control)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
+    idempotency_key: IdempotencyKey = None,
 ) -> list[TextContent | ImageContent]:
+    existing = await _lookup("img2img", idempotency_key)
+    if existing:
+        return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Transforming an image")
     image_name = await _resolve_image(image_path)
     graph = await create_img2img_graph(
@@ -1392,7 +1738,7 @@ async def img2img(
         cfg_scale=cfg_scale, scheduler=scheduler, seed=seed,
     )
     try:
-        batch_id, result_name = await _run_graph(graph)
+        batch_id, result_name = await _run_graph(graph, "img2img", idempotency_key)
     except GenerationPending as pending:
         return _pending_result(pending)
     if result_name is None:
@@ -1402,22 +1748,27 @@ async def img2img(
         TextContent(
             type="text",
             text=_bounded_output(
-                f"Image transformation completed!\n\nOriginal: {image_name}\nResult: {result_name}\n"
-                f"Strength: {strength}\n\nImage URL: {image_url}\n\nView at: {_view_url(result_name)}"
+                f"Image transformation completed!\n\nBatch ID: {batch_id}\nOriginal: {image_name}\nResult: {result_name}\n"
+                f"Strength: {strength}\n\nImage URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(result_name)}"
             ),
         ),
         await _image_content(result_name),
+        _resource_link("images", result_name, "image/png"),
     ]
 
 
 async def upscale_image_tool(
     image_path: Annotated[str, Field(description="Path to the image file to upscale, OR image_name from a previous generation", min_length=1, max_length=4096)],
     model_key: Annotated[Optional[str], Field(description="Upscaling model key to use (optional, uses default if not specified)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
+    idempotency_key: IdempotencyKey = None,
 ) -> list[TextContent | ImageContent]:
+    existing = await _lookup("upscale_image", idempotency_key)
+    if existing:
+        return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Upscaling an image")
     image_name = await _resolve_image(image_path)
     try:
-        upscaled = await upscale_image(image_name, model_key)
+        upscaled = await upscale_image(image_name, model_key, idempotency_key)
     except GenerationPending as pending:
         return _pending_result(pending)
     image_url = await get_image_url(upscaled)
@@ -1426,33 +1777,75 @@ async def upscale_image_tool(
             type="text",
             text=_bounded_output(
                 f"Image upscaled successfully!\n\nOriginal: {image_name}\nUpscaled: {upscaled}\n\n"
-                f"Image URL: {image_url}\n\nView at: {_view_url(upscaled)}"
+                f"Image URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(upscaled)}"
             ),
         ),
         await _image_content(upscaled),
+        _resource_link("images", upscaled, "image/png"),
     ]
 
+
+def _resource_name(name: str) -> str:
+    if len(name) > 256 or not re.fullmatch(IDENTIFIER_PATTERN, name):
+        raise ResourceError("Invalid file name.")
+    return name
+
+
+async def _resource_file(kind: str, name: str, what: str) -> bytes:
+    name = _resource_name(name)
+    try:
+        return await _download(_file_path(kind, name), MAX_INLINE_BYTES, what)
+    except MediaTooLarge as exc:
+        measured = f"{exc.size} bytes" if exc.size is not None else "size unknown"
+        raise ResourceError(
+            f"The {what} is too large to transfer ({measured}, limit INVOKEAI_MAX_INLINE_BYTES={MAX_INLINE_BYTES})."
+        ) from None
+    except ToolError as exc:
+        raise ResourceError(str(exc)) from None
+
+
+@mcp.resource(
+    "invokeai://videos/{video_name}", name="video", title="Generated Video",
+    description="A finished InvokeAI video (MP4) by its Video Name.", mime_type="video/mp4",
+)
+async def video_resource(video_name: str) -> bytes:
+    return await _resource_file("videos", video_name, "video")
+
+
+@mcp.resource(
+    "invokeai://images/{image_name}", name="image", title="Generated Image",
+    description="A full-size InvokeAI image by its Image Name.", mime_type="image/png",
+)
+async def image_resource(image_name: str) -> bytes:
+    return await _resource_file("images", image_name, "image")
+
+
+_WAIT_NOTE = (
+    f" Waits at most {MAX_WAIT_SECONDS:g} s, then returns the batch_id of the still running job for "
+    "get_generation_result; do not queue it again. To retry a call safely, pass the same idempotency_key."
+)
 
 if not READ_ONLY:
     mcp.tool(
         name="generate_video", title="Generate Video",
-        description="Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result.",
-        annotations=CREATE_ANNOTATIONS,
+        description="Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result. "
+        "To retry a call safely, pass the same idempotency_key: it queues nothing twice and returns the batch with its state.",
+        annotations=CREATE_ANNOTATIONS, output_schema=None,
     )(generate_video)
     mcp.tool(
         name="generate_image", title="Generate Image",
-        description="Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL.",
-        annotations=CREATE_ANNOTATIONS,
+        description="Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL." + _WAIT_NOTE,
+        annotations=CREATE_ANNOTATIONS, output_schema=None,
     )(generate_image)
     mcp.tool(
         name="img2img", title="Image to Image",
-        description="Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images.",
-        annotations=CREATE_ANNOTATIONS,
+        description="Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images." + _WAIT_NOTE,
+        annotations=CREATE_ANNOTATIONS, output_schema=None,
     )(img2img)
     mcp.tool(
         name="upscale_image", title="Upscale Image",
-        description="Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image.",
-        annotations=CREATE_ANNOTATIONS,
+        description="Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image." + _WAIT_NOTE,
+        annotations=CREATE_ANNOTATIONS, output_schema=None,
     )(upscale_image_tool)
 
 def main() -> None:

@@ -87,6 +87,20 @@
           "isRequired": false,
           "isSecret": false,
           "default": "240"
+        },
+        {
+          "name": "INVOKEAI_MAX_WAIT_SECONDS",
+          "description": "Longest time in seconds one tool call waits for a job (0 < value <= 86400); keep it below every proxy and client timeout.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "25"
+        },
+        {
+          "name": "INVOKEAI_MAX_INLINE_BYTES",
+          "description": "Largest file in bytes (before base64) sent inline or through resources/read; 0 switches both off.",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "8388608"
         }
       ]
     }
@@ -120,13 +134,12 @@
             "description": "Get the status of the InvokeAI processing queue.",
             "title": "Get Queue Status",
             "annotations": {
-              "readOnlyHint": true,
               "destructiveHint": false,
               "idempotentHint": true,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "queue_id": {
                   "default": "default",
@@ -137,7 +150,8 @@
                   "type": "string"
                 }
               },
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -145,13 +159,12 @@
             "description": "List available AI models in InvokeAI.",
             "title": "List Models",
             "annotations": {
-              "readOnlyHint": true,
               "destructiveHint": false,
               "idempotentHint": true,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "model_type": {
                   "default": "main",
@@ -167,21 +180,21 @@
                   "type": "string"
                 }
               },
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
             "name": "get_generation_result",
-            "description": "Wait for and fetch the result of a video queued by generate_video, or of an image that generate_image, img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending.",
+            "description": "Wait for and fetch the result of a video queued by generate_video, or of an image that generate_image, img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending. One call waits at most 25 s. A finished video comes with a preview picture and a resource link; see include_media.",
             "title": "Get Generation Result",
             "annotations": {
-              "readOnlyHint": true,
               "destructiveHint": false,
               "idempotentHint": true,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "batch_id": {
                   "description": "Batch ID returned by a generation that was still running",
@@ -191,31 +204,41 @@
                   "type": "string"
                 },
                 "wait_seconds": {
-                  "default": 120,
-                  "description": "Seconds to wait for the job to finish (0 = just check)",
-                  "maximum": 300,
+                  "default": 25,
+                  "description": "Seconds to wait for the job to finish (0 = just check). At most 25; longer values are shortened. Call again while the job is running.",
+                  "maximum": 25,
                   "minimum": 0,
                   "type": "integer"
+                },
+                "include_media": {
+                  "default": "preview",
+                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 8388608 bytes - it can cost the model many tokens. none: text only.",
+                  "enum": [
+                    "preview",
+                    "inline",
+                    "none"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [
                 "batch_id"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
             "name": "generate_video",
-            "description": "Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result.",
+            "description": "Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result. To retry a call safely, pass the same idempotency_key: it queues nothing twice and returns the batch with its state.",
             "title": "Generate Video",
             "annotations": {
-              "readOnlyHint": false,
               "destructiveHint": false,
               "idempotentHint": false,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "image_name of a previous generation, or a path to the first frame on the server",
@@ -279,27 +302,52 @@
                   ],
                   "default": null,
                   "description": "Random seed for reproducibility (optional)"
+                },
+                "idempotency_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
+                },
+                "include_media": {
+                  "default": "preview",
+                  "description": "What to attach to a finished result. preview: a small picture (for a video, frames showing the motion) and a resource link. inline: also the whole video as an embedded resource, only up to 8388608 bytes - it can cost the model many tokens. none: text only.",
+                  "enum": [
+                    "preview",
+                    "inline",
+                    "none"
+                  ],
+                  "type": "string"
                 }
               },
               "required": [
                 "image_path",
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
             "name": "generate_image",
-            "description": "Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL.",
+            "description": "Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL. Waits at most 25 s, then returns the batch_id of the still running job for get_generation_result; do not queue it again. To retry a call safely, pass the same idempotency_key.",
             "title": "Generate Image",
             "annotations": {
-              "readOnlyHint": false,
               "destructiveHint": false,
               "idempotentHint": false,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "prompt": {
                   "description": "The text prompt describing the image to generate",
@@ -430,26 +478,41 @@
                   ],
                   "default": null,
                   "description": "VAE model identifier (optional, overrides model's built-in VAE)"
+                },
+                "idempotency_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
                 }
               },
               "required": [
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
             "name": "img2img",
-            "description": "Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images.",
+            "description": "Transform an existing image using a text prompt (image-to-image generation). Creates a new image; useful for refining, modifying, or stylizing existing images. Waits at most 25 s, then returns the batch_id of the still running job for get_generation_result; do not queue it again. To retry a call safely, pass the same idempotency_key.",
             "title": "Image to Image",
             "annotations": {
-              "readOnlyHint": false,
               "destructiveHint": false,
               "idempotentHint": false,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the source image file to transform, OR image_name from a previous generation",
@@ -579,27 +642,42 @@
                   ],
                   "default": null,
                   "description": "VAE model identifier (optional, overrides model's built-in VAE)"
+                },
+                "idempotency_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
                 }
               },
               "required": [
                 "image_path",
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
             "name": "upscale_image",
-            "description": "Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image.",
+            "description": "Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image. Waits at most 25 s, then returns the batch_id of the still running job for get_generation_result; do not queue it again. To retry a call safely, pass the same idempotency_key.",
             "title": "Upscale Image",
             "annotations": {
-              "readOnlyHint": false,
               "destructiveHint": false,
               "idempotentHint": false,
-              "openWorldHint": true
+              "openWorldHint": true,
+              "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the image file to upscale, OR image_name from a previous generation",
@@ -621,12 +699,28 @@
                   ],
                   "default": null,
                   "description": "Upscaling model key to use (optional, uses default if not specified)"
+                },
+                "idempotency_key": {
+                  "anyOf": [
+                    {
+                      "maxLength": 128,
+                      "minLength": 1,
+                      "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI)."
                 }
               },
               "required": [
                 "image_path"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           }
         ],

@@ -84,7 +84,7 @@ def test_generate_video_only_queues_and_links_every_node(monkeypatch):
     async def fake_list(model_type="main"):
         return [m for m in _models() if m["type"] == model_type]
 
-    async def fake_enqueue(graph, queue_id="default"):
+    async def fake_enqueue(graph, tool, idempotency_key=None):
         queued.append(graph)
         return {"batch": {"batch_id": "batch-1"}}
 
@@ -124,7 +124,7 @@ def test_get_generation_result_returns_video(monkeypatch):
         base_url="http://invoke",
         transport=httpx.MockTransport(lambda r: httpx.Response(200, json=answers[r.url.path])),
     )
-    result = asyncio.run(mod.get_generation_result("batch-1", 0))
+    result = asyncio.run(mod.get_generation_result("batch-1", 0, "none"))
     assert "/api/v1/videos/i/clip.mp4/full" in result[0].text
 
 

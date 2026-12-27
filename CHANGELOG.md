@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Finished videos come with a preview picture (frames via `ffmpeg`, otherwise
+  InvokeAI's thumbnail) and a `resource_link`.
+- `include_media` (`preview`, `inline`, `none`) on `get_generation_result` and
+  `generate_video`; `INVOKEAI_MAX_INLINE_BYTES` (default 8 MiB).
+- Resources `invokeai://videos/{video_name}` and `invokeai://images/{image_name}`;
+  image results link to them.
+- `INVOKEAI_MAX_WAIT_SECONDS` (default 25) limits how long one call waits, so no
+  proxy or client on the way cuts it off; `wait_seconds` is shortened to it.
+- MCP progress notifications while waiting, when the client sends a `progressToken`.
+- `idempotency_key` on `generate_video`, `generate_image`, `img2img` and
+  `upscale_image`: a repeated call never queues a second job.
+- Every answer about a batch names its `batch_id` and says whether to queue it
+  again; an unknown `batch_id` is reported instead of staying "running".
+
 ### Fixed
 - Errors now say why: a missing model, InvokeAI's `detail` on a failed request
   and the queue item's error on a failed generation, instead of the generic

@@ -10,6 +10,11 @@ mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
   * Install combined InvokeAI/MCP SVG icon for AppStream and registry metadata.
   * Upstream checked 2026-12-04: v1.0.1 plus main 2b76649 already included;
     no newer commits, releases or published upstream security advisories.
+  * Show video results to clients outside InvokeAI's network: preview picture,
+    include_media parameter, invokeai:// resources limited by
+    INVOKEAI_MAX_INLINE_BYTES. Recommend ffmpeg for the frame preview.
+  * Limit one call's wait with INVOKEAI_MAX_WAIT_SECONDS (default 25), send
+    MCP progress and accept an idempotency_key so a retry queues no duplicate.
   * Report slow generations as pending and add get_generation_result so
     jobs longer than the proxy timeout no longer end in HTTP 502.
 

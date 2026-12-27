@@ -57,7 +57,7 @@ def test_generate_image_returns_standard_mcp_image_content(monkeypatch):
     async def fake_graph(**kwargs):
         return {}
 
-    async def fake_run(graph):
+    async def fake_run(graph, tool, idempotency_key=None):
         return "batch", "generated.png"
 
     async def fake_url(name):
@@ -72,7 +72,7 @@ def test_generate_image_returns_standard_mcp_image_content(monkeypatch):
     monkeypatch.setattr(mod, "_image_content", fake_content)
 
     result = asyncio.run(mod.mcp.call_tool("generate_image", {"prompt": "elf"}))
-    assert [item.type for item in result.content] == ["text", "image"]
+    assert [item.type for item in result.content] == ["text", "image", "resource_link"]
     assert result.content[1].data == "aGVsbG8="
 
 
@@ -274,8 +274,8 @@ def test_slow_generation_is_reported_pending_not_failed(monkeypatch):
     async def fake_graph(**kwargs):
         return {}
 
-    async def fake_enqueue(graph, queue_id="default"):
-        return {"batch": {"batch_id": "slow-batch"}}
+    async def fake_enqueue(graph, tool, idempotency_key=None):
+        return "slow-batch"
 
     monkeypatch.setattr(mod, "create_text2img_graph", fake_graph)
     monkeypatch.setattr(mod, "enqueue_graph", fake_enqueue)
@@ -326,7 +326,7 @@ def test_get_generation_result_returns_image(monkeypatch):
     monkeypatch.setattr(mod, "get_image_url", fake_url)
     monkeypatch.setattr(mod, "_image_content", fake_content)
     result = asyncio.run(mod.get_generation_result("b1", wait_seconds=0))
-    assert [c.type for c in result] == ["text", "image"]
+    assert [c.type for c in result] == ["text", "image", "resource_link"]
 
 
 def test_upload_endpoint_and_default_sdxl_model(monkeypatch, tmp_path):

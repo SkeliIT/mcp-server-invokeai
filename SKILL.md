@@ -13,7 +13,7 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 2. `generate_image` for text-to-image; `img2img` to transform an existing image; `upscale_image` to enlarge one.
 3. Results return an `image_name` that can be passed as `image_path` to `img2img`/`upscale_image` to chain steps.
 - `generate_video` animates a start image; it only queues the job (many minutes), so collect it later with `get_generation_result` and never queue it twice.
-4. If a generation answers that it is still running, call `get_generation_result` with the returned `batch_id` (repeat while pending); do not start a new generation.
+4. If a generation answers that it is still running, call `get_generation_result` with the returned `batch_id` (repeat while pending); do not start a new generation. A finished video shows a preview; do not ask for `include_media="inline"` unless the whole file is needed, and read the `invokeai://` resource to get the file.
 5. `get_queue_status` if a job seems stuck.
 
 ## Notes
@@ -26,4 +26,4 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 - Use `mcp-server-invokeai` or `python -m mcp_server_invokeai` over stdio.
 - If output is truncated, narrow the request. Do not retry generation blindly:
   a timeout or missing output can still leave a job/image in InvokeAI.
-  Slow GPU: long jobs are reported as pending and fetched with `get_generation_result`; keep `INVOKEAI_GENERATION_TIMEOUT` ~60 s below the client/proxy timeout.
+  Slow GPU: long jobs are reported as pending and fetched with `get_generation_result`; one call waits at most `INVOKEAI_MAX_WAIT_SECONDS` (25 s), so repeat `get_generation_result`. Pass an `idempotency_key` to make a retry safe.
