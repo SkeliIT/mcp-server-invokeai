@@ -101,3 +101,17 @@ def test_another_account_does_not_get_the_same_link(monkeypatch, tmp_path):
     calls = _wire(monkeypatch, tmp_path, owner="bob")
     assert _shared(_text(), tmp_path) != _shared(first, tmp_path)
     assert len(calls) == 1
+
+
+def test_parallel_writers_cannot_exceed_the_total_cap(tmp_path):
+    store = ShareStore(str(tmp_path), "https://example.test/files", total_bytes=100)
+
+    async def chunks():
+        yield b"\0\0\0\x18ftypmp42" + b"x" * 40
+        other = tmp_path / ("a" * 43)  # another process wrote its share meanwhile
+        other.mkdir()
+        (other / ".partial").write_bytes(b"x" * 80)
+
+    with pytest.raises(ValueError, match="full"):
+        asyncio.run(store.publish("v.mp4", chunks()))
+    assert not list(tmp_path.glob("*/v.mp4"))

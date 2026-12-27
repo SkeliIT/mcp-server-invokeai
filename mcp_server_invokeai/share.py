@@ -101,6 +101,10 @@ class ShareStore:
                     stream.write(chunk)
             if head[4:8] != b"ftyp":
                 raise ValueError("file is not an MP4 video")
+            # written by others meanwhile; .partial files count, so the cap holds
+            if self._used() > self.total_bytes:
+                raise ValueError("the share directory is full")
+            (folder / ".owner").touch(mode=0o600)
             (folder / ".owner").write_text(self.owner)
             # explicit, the service umask would hide the file from the web server
             partial.chmod(0o644)
