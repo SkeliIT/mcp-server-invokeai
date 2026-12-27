@@ -47,6 +47,7 @@ dependencies = [
     "mcp>=2.0.0b2",
     "fastmcp>=4.1.4",
     "pydantic>=2",
+    "pillow>=10",
 ]
 
 [project.urls]

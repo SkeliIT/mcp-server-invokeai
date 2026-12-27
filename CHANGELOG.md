@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Errors now say why: a missing model, InvokeAI's `detail` on a failed request
+  and the queue item's error on a failed generation, instead of the generic
+  "Error calling tool".
+- Large images no longer break the client's 1 MiB event limit: the inline
+  image is a JPEG preview (longest side 1024 px), the URL still serves the
+  full original. Upscaled results up to 100 MiB are accepted.
+- `upscale_image` uses 256 px tiles; the 512 px default ran out of GPU memory.
+- A refused connection is no longer reported as a timeout; busy, stopped and
+  broken connections have separate messages, and polling rides out short outages.
+- A canceled batch (also after an InvokeAI restart) is reported as canceled
+  instead of staying "still running".
+
 ### Added
 - `INVOKEAI_EMAIL` and `INVOKEAI_PASSWORD` sign in to a multi-user InvokeAI;
   the token is renewed when it expires. Over plain HTTP to a non-loopback host

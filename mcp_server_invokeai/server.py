@@ -6,6 +6,7 @@ Provides tools for image generation using a local InvokeAI instance.
 
 import asyncio
 import base64
+import io
 import ipaddress
 import json
 import logging
@@ -18,6 +19,7 @@ from typing import Annotated, Any, Literal, Optional
 from urllib.parse import quote, urljoin, urlsplit
 
 import httpx
+from PIL import Image
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from mcp.types import ImageContent, TextContent, ToolAnnotations
@@ -61,7 +63,12 @@ DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_ERROR_CHARS = 500
+# Full-size download; a 4x upscale PNG is tens of megabytes. Only a preview is returned.
+MAX_IMAGE_BYTES = 100 * 1024 * 1024
+# Clients cap one server-sent event at 1 MiB; base64 adds a third on top of this.
+MAX_INLINE_IMAGE_BYTES = 512 * 1024
+MAX_PREVIEW_SIDE = 1024
 MAX_OUTPUT_CHARS = 16000
 IDENTIFIER_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$"
 
@@ -162,13 +169,54 @@ def get_client() -> httpx.AsyncClient:
     return http_client
 
 
+async def _error_detail(response: httpx.Response) -> str:
+    """InvokeAI's own reason for a failed request: the `detail` field only, bounded."""
+    body = bytearray()
+    async for chunk in response.aiter_bytes():
+        body.extend(chunk)
+        if len(body) > 65536:
+            return ""
+    try:
+        detail = json.loads(bytes(body))["detail"]
+        if isinstance(detail, list):  # request validation errors; `input` is left out
+            detail = "; ".join(
+                f"{'.'.join(str(part) for part in e.get('loc', []))}: {e.get('msg', '')}" for e in detail
+            )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return ""
+    return str(detail)[:MAX_ERROR_CHARS]
+
+
+class InvokeAIUnavailable(ToolError):
+    """InvokeAI gave no usable answer; the request may succeed later."""
+
+
+def _transport_error(exc: httpx.HTTPError) -> InvokeAIUnavailable:
+    """Say which way the connection failed, without leaking URLs or internals."""
+    if isinstance(exc, httpx.ConnectTimeout):
+        reason = "Cannot connect to InvokeAI: the connection timed out. Check the API URL and network."
+    elif isinstance(exc, httpx.ConnectError):
+        reason = (
+            "Cannot connect to InvokeAI: the service is stopped or restarting, or the API URL is wrong."
+        )
+    elif isinstance(exc, httpx.TimeoutException):
+        reason = (
+            f"InvokeAI accepted the connection but did not answer within {REQUEST_TIMEOUT:g} s: "
+            "its API is busy. Queued and running jobs are not cancelled by this."
+        )
+    else:
+        reason = "The connection to InvokeAI broke; the service may have crashed or be restarting."
+    return InvokeAIUnavailable(reason)
+
+
 async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
     """Bound API responses and expose only safe, actionable transport errors."""
     try:
         async with get_client().stream(method, path, **kwargs) as response:
             if not response.is_success:
+                detail = await _error_detail(response)
                 raise ToolError(
-                    f"InvokeAI returned HTTP {response.status_code}. "
+                    f"InvokeAI returned HTTP {response.status_code}{f': {detail}' if detail else ''}. "
                     "Check the selected image/model/queue and the InvokeAI service configuration."
                 )
             body = bytearray()
@@ -184,37 +232,47 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
             except (ValueError, UnicodeDecodeError):
                 raise ToolError("InvokeAI returned invalid JSON; check the API URL and service version.") from None
             return result
-    except httpx.HTTPError:
-        raise ToolError("Cannot reach InvokeAI within the request timeout; check the API URL and service.") from None
+    except httpx.HTTPError as exc:
+        raise _transport_error(exc) from None
+
+
+def _preview(data: bytes) -> bytes:
+    """A downscaled JPEG copy of an image, small enough for the tool result."""
+    try:
+        with Image.open(io.BytesIO(data)) as source:
+            image = source.convert("RGBA")
+        image.thumbnail((MAX_PREVIEW_SIDE, MAX_PREVIEW_SIDE))
+        flat = Image.new("RGB", image.size, "white")  # JPEG has no transparency
+        flat.paste(image, mask=image)
+        while True:
+            output = io.BytesIO()
+            flat.save(output, "JPEG", quality=85)
+            if output.tell() <= MAX_INLINE_IMAGE_BYTES:
+                return output.getvalue()
+            flat = flat.resize((max(1, flat.width * 3 // 4), max(1, flat.height * 3 // 4)))
+    except (OSError, Image.DecompressionBombError):
+        raise ToolError("Cannot make a preview of the generated image; open its URL instead.") from None
 
 
 async def _image_content(image_name: str) -> ImageContent:
-    """Download generated output so the MCP client need not reach InvokeAI."""
-    mime_type = {
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".webp": "image/webp",
-        ".png": "image/png",
-    }.get(Path(image_name).suffix.lower(), "image/png")
+    """Return a preview of the output so the MCP client need not reach InvokeAI."""
     try:
         async with get_client().stream(
             "GET", f"/api/v1/images/i/{quote(image_name, safe='')}/full"
         ) as response:
             if not response.is_success:
                 raise ToolError(f"InvokeAI returned HTTP {response.status_code} while downloading the image.")
-            declared_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-            if declared_type.startswith("image/"):
-                mime_type = declared_type
             body = bytearray()
             async for chunk in response.aiter_bytes():
                 if len(body) + len(chunk) > MAX_IMAGE_BYTES:
-                    raise ToolError("Generated image exceeds the 10 MiB artifact limit.")
+                    raise ToolError("Generated image is too large to preview; open its URL instead.")
                 body.extend(chunk)
     except httpx.HTTPError:
         raise ToolError("Cannot download the generated image from InvokeAI.") from None
     if not body:
         raise ToolError("InvokeAI returned an empty generated image.")
-    return ImageContent(data=base64.b64encode(body).decode("ascii"), mimeType=mime_type)
+    preview = await asyncio.to_thread(_preview, bytes(body))
+    return ImageContent(data=base64.b64encode(preview).decode("ascii"), mimeType="image/jpeg")
 
 
 def _bounded_output(text: str) -> str:
@@ -242,12 +300,8 @@ async def enqueue_graph(graph: dict, queue_id: str = DEFAULT_QUEUE_ID) -> dict:
     return response.json()
 
 
-async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[dict]:
-    """Return the image or video output saved by this batch, or None if it cannot be determined.
-
-    The gallery is shared: on a server used by several people the newest image
-    is not necessarily ours, so the answer is read from the batch's own queue item.
-    """
+async def _batch_item(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[dict]:
+    """Return this batch's own queue item, searching the 50 newest ones."""
     response = await _request(
         "GET", f"/api/v1/queue/{queue_id}/item_ids", params={"order_dir": "DESC", "limit": 50},
     )
@@ -255,18 +309,39 @@ async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Opti
     for item_id in response.json().get("item_ids", [])[:50]:
         item_response = await _request("GET", f"/api/v1/queue/{queue_id}/i/{item_id}")
         item = item_response.json()
-        if item.get("batch_id") != batch_id:
-            continue
-        session = item.get("session", {})
-        prepared = session.get("source_prepared_mapping", {})
-        results = session.get("results", {})
-        for source_id, output_type in (("save_image", "image_output"), ("save_video", "video_output")):
-            for node_id in prepared.get(source_id, []):
-                output = results.get(node_id, {})
-                if output.get("type") == output_type:
-                    return output
-        return None
+        if item.get("batch_id") == batch_id:
+            return item
     return None
+
+
+async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[dict]:
+    """Return the image or video output saved by this batch, or None if it cannot be determined.
+
+    The gallery is shared: on a server used by several people the newest image
+    is not necessarily ours, so the answer is read from the batch's own queue item.
+    """
+    item = await _batch_item(batch_id, queue_id)
+    if item is None:
+        return None
+    session = item.get("session", {})
+    prepared = session.get("source_prepared_mapping", {})
+    results = session.get("results", {})
+    for source_id, output_type in (("save_image", "image_output"), ("save_video", "video_output")):
+        for node_id in prepared.get(source_id, []):
+            output = results.get(node_id, {})
+            if output.get("type") == output_type:
+                return output
+    return None
+
+
+async def _batch_failure(batch_id: str, queue_id: str) -> str:
+    """The error InvokeAI recorded on the failed queue item, if it can be read."""
+    try:
+        item = await _batch_item(batch_id, queue_id) or {}
+    except (ToolError, httpx.HTTPError):
+        return ""
+    reason = ": ".join(str(item[k]) for k in ("error_type", "error_message") if item.get(k))
+    return reason[:MAX_ERROR_CHARS]
 
 
 class GenerationPending(Exception):
@@ -311,16 +386,34 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
 
     while True:
         # Get batch status
-        response = await _request("GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status")
+        try:
+            response = await _request("GET", f"/api/v1/queue/{queue_id}/b/{batch_id}/status")
+        except InvokeAIUnavailable as exc:
+            # A busy or restarting InvokeAI is worth waiting for within the budget.
+            if loop.time() - start_time + 1 > timeout:
+                raise InvokeAIUnavailable(
+                    f"{exc} The state of batch_id {batch_id} is unknown; do not queue it again, "
+                    "call get_generation_result later."
+                ) from None
+            await asyncio.sleep(1)
+            continue
         response.raise_for_status()
         status_data = response.json()
 
         # Check for failures
         failed_count = status_data.get("failed", 0)
         if failed_count > 0:
+            reason = await _batch_failure(batch_id, queue_id)
             raise ToolError(
                 f"Generation failed with {failed_count} failed item(s). "
+                f"{f'InvokeAI reports {reason}. ' if reason else ''}"
                 "Check the InvokeAI logs for model or GPU errors."
+            )
+
+        if status_data.get("canceled", 0) > 0:
+            raise ToolError(
+                f"Batch {batch_id} was canceled and will produce no output. InvokeAI also cancels "
+                "running jobs when it restarts (for example after running out of memory)."
             )
 
         # Check completion
@@ -369,13 +462,13 @@ def _safe_upload_path(image_path: str) -> Path:
     """Resolve symlinks and confine the path to the allowed roots and image types."""
     path = Path(image_path).expanduser().resolve()
     if not any(path.is_relative_to(root) for root in _upload_roots()):
-        raise ValueError("Image path is outside the allowed upload directories (see INVOKEAI_UPLOAD_ROOT)")
+        raise ToolError("Image path is outside the allowed upload directories (see INVOKEAI_UPLOAD_ROOT)")
     if path.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
-        raise ValueError(f"Unsupported image type: {path.suffix or '(none)'}")
+        raise ToolError(f"Unsupported image type: {path.suffix or '(none)'}")
     if not path.is_file():
-        raise ValueError(f"Image file not found: {path.name}")
+        raise ToolError(f"Image file not found: {path.name}")
     if path.stat().st_size > MAX_UPLOAD_BYTES:
-        raise ValueError("Image file is too large to upload")
+        raise ToolError("Image file is too large to upload")
     return path
 
 
@@ -422,7 +515,7 @@ async def default_model_key() -> str:
         for model in models:
             if model.get("base") == base:
                 return model["key"]
-    raise ValueError("No suitable model found (need an sd-1 or sdxl main model)")
+    raise ToolError("No suitable model found (need an sd-1 or sdxl main model)")
 
 
 async def create_text2img_graph(
@@ -448,16 +541,16 @@ async def create_text2img_graph(
     # Get model information
     model_info = await get_model_info(model_key)
     if not model_info:
-        raise ValueError(f"Model {model_key} not found")
+        raise ToolError(f"Model {model_key} not found")
 
     # Validate model info has required fields
     if not isinstance(model_info, dict):
-        raise ValueError(f"Model {model_key} returned invalid data type: {type(model_info)}")
+        raise ToolError(f"Model {model_key} returned invalid data type: {type(model_info)}")
 
     required_fields = ["key", "hash", "name", "base", "type"]
     for field in required_fields:
         if field not in model_info or model_info[field] is None:
-            raise ValueError(f"Model {model_key} is missing required field: {field}")
+            raise ToolError(f"Model {model_key} is missing required field: {field}")
 
     # Generate random seed if not provided
     if seed is None:
@@ -537,13 +630,13 @@ async def create_text2img_graph(
     if lora_key is not None:
         lora_info = await get_model_info(lora_key)
         if not lora_info:
-            raise ValueError(f"LoRA model {lora_key} not found")
+            raise ToolError(f"LoRA model {lora_key} not found")
 
         # Validate LoRA info has required fields
         required_fields = ["key", "hash", "name", "base", "type"]
         for field in required_fields:
             if field not in lora_info or lora_info[field] is None:
-                raise ValueError(f"LoRA model {lora_key} is missing required field: {field}")
+                raise ToolError(f"LoRA model {lora_key} is missing required field: {field}")
 
         nodes["lora_loader"] = {
             "type": "lora_loader",
@@ -562,13 +655,13 @@ async def create_text2img_graph(
     if vae_key is not None:
         vae_info = await get_model_info(vae_key)
         if not vae_info:
-            raise ValueError(f"VAE model {vae_key} not found")
+            raise ToolError(f"VAE model {vae_key} not found")
 
         # Validate VAE info has required fields
         required_fields = ["key", "hash", "name", "base", "type"]
         for field in required_fields:
             if field not in vae_info or vae_info[field] is None:
-                raise ValueError(f"VAE model {vae_key} is missing required field: {field}")
+                raise ToolError(f"VAE model {vae_key} is missing required field: {field}")
 
         nodes["vae_loader"] = {
             "type": "vae_loader",
@@ -704,16 +797,16 @@ async def create_img2img_graph(
     # Get model information
     model_info = await get_model_info(model_key)
     if not model_info:
-        raise ValueError(f"Model {model_key} not found")
+        raise ToolError(f"Model {model_key} not found")
 
     # Validate model info has required fields
     if not isinstance(model_info, dict):
-        raise ValueError(f"Model {model_key} returned invalid data type: {type(model_info)}")
+        raise ToolError(f"Model {model_key} returned invalid data type: {type(model_info)}")
 
     required_fields = ["key", "hash", "name", "base", "type"]
     for field in required_fields:
         if field not in model_info or model_info[field] is None:
-            raise ValueError(f"Model {model_key} is missing required field: {field}")
+            raise ToolError(f"Model {model_key} is missing required field: {field}")
 
     # Generate random seed if not provided
     if seed is None:
@@ -806,13 +899,13 @@ async def create_img2img_graph(
     if lora_key is not None:
         lora_info = await get_model_info(lora_key)
         if not lora_info:
-            raise ValueError(f"LoRA model {lora_key} not found")
+            raise ToolError(f"LoRA model {lora_key} not found")
 
         # Validate LoRA info has required fields
         required_fields = ["key", "hash", "name", "base", "type"]
         for field in required_fields:
             if field not in lora_info or lora_info[field] is None:
-                raise ValueError(f"LoRA model {lora_key} is missing required field: {field}")
+                raise ToolError(f"LoRA model {lora_key} is missing required field: {field}")
 
         nodes["lora_loader"] = {
             "type": "lora_loader",
@@ -831,13 +924,13 @@ async def create_img2img_graph(
     if vae_key is not None:
         vae_info = await get_model_info(vae_key)
         if not vae_info:
-            raise ValueError(f"VAE model {vae_key} not found")
+            raise ToolError(f"VAE model {vae_key} not found")
 
         # Validate VAE info has required fields
         required_fields = ["key", "hash", "name", "base", "type"]
         for field in required_fields:
             if field not in vae_info or vae_info[field] is None:
-                raise ValueError(f"VAE model {vae_key} is missing required field: {field}")
+                raise ToolError(f"VAE model {vae_key} is missing required field: {field}")
 
         nodes["vae_loader"] = {
             "type": "vae_loader",
@@ -975,19 +1068,19 @@ async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str
     if model_key is None:
         models = await list_models("spandrel_image_to_image")
         if not models:
-            raise ValueError("No upscaling models available")
+            raise ToolError("No upscaling models available")
         model_key = models[0]["key"]  # Use first available model
 
     # Get model information
     model_info = await get_model_info(model_key)
     if not model_info:
-        raise ValueError(f"Upscaling model {model_key} not found")
+        raise ToolError(f"Upscaling model {model_key} not found")
 
     # Validate model info has required fields
     required_fields = ["key", "hash", "name", "base", "type"]
     for field in required_fields:
         if field not in model_info or model_info[field] is None:
-            raise ValueError(f"Upscaling model {model_key} is missing required field: {field}")
+            raise ToolError(f"Upscaling model {model_key} is missing required field: {field}")
 
     # Create simple upscaling graph
     graph = {
@@ -1001,6 +1094,8 @@ async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str
             "upscale": {
                 "type": "spandrel_image_to_image",
                 "id": "upscale",
+                # The default 512 px tiles make SwinIR run out of memory on 16 GB cards.
+                "tile_size": 256,
                 "image_to_image_model": {
                     "key": model_info["key"],
                     "hash": model_info["hash"],
@@ -1039,7 +1134,7 @@ async def upscale_image(image_name: str, model_key: Optional[str] = None) -> str
             if output.get("type") == "image_output":
                 return output["image"]["image_name"]
 
-    raise ValueError("Upscaling failed: no output image found")
+    raise ToolError("Upscaling failed: no output image found")
 
 
 Scheduler = Literal["euler","euler_k","lms","ddim","ddpm","deis","pndm","heun","dpm_2","dpm_2_a","dpmpp_2s","dpmpp_2m","dpmpp_2m_k","dpmpp_sde","dpmpp_sde_k","unipc","lcm"]

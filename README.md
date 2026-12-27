@@ -118,9 +118,9 @@ pip install -e .
 | `INVOKEAI_GENERATION_TIMEOUT` | `240`                          | No     | Seconds to wait for a queued generation/upscale before reporting it as still running (see `get_generation_result`). |
 
 No credential parameters are accepted or logged. Do not put credentials in the
-API URL. InvokeAI must run in single-user mode or behind an independently
-authenticated local gateway: this server does not implement InvokeAI multiuser
-Bearer login. Environment proxy settings are not inherited by the API client.
+API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
+`INVOKEAI_PASSWORD`; otherwise it must run in single-user mode or behind an
+independently authenticated local gateway. Environment proxy settings are not inherited by the API client.
 
 Requests time out after `INVOKEAI_REQUEST_TIMEOUT` (default 120) seconds; generation
 polling stops after `INVOKEAI_GENERATION_TIMEOUT` (default 240) seconds. A job that
@@ -131,6 +131,17 @@ caller fetches the image with `get_generation_result`. Keep
 and the reverse proxy's `ProxyTimeout`), otherwise the gateway answers `HTTP 502`
 before the server can report the pending job. Invalid values are logged and
 replaced by the default.
+
+While InvokeAI runs a large video job its API can be slow, and if the host runs
+out of memory the service is killed and restarted. The errors tell these apart:
+*stopped or restarting* (connection refused), *connection timed out* (network),
+*API is busy* (connected, no answer within `INVOKEAI_REQUEST_TIMEOUT`) and
+*connection broke*. Polling retries all of them until its wait budget is used up,
+then reports the `batch_id` as state unknown. InvokeAI cancels running jobs when
+it restarts; such a batch is reported as canceled. In mcprack, a `wait_seconds`
+of up to 300 needs the server's *Request timeout* above that value (the default
+for a server without one is 10 s, 25 s inside an aggregate).
+
 API responses larger than 2 MiB fail explicitly, and tool text is capped at
 16000 characters with a truncation notice. Uploads accept PNG/JPEG/WebP up to
 50 MiB. Prompts are limited to 10000 characters, seeds to unsigned 32-bit integers,

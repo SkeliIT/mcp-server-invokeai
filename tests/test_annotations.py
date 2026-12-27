@@ -89,14 +89,14 @@ def test_upload_path_confinement(monkeypatch, tmp_path):
     good = tmp_path / "a.png"
     good.write_bytes(b"x")
     assert mod._safe_upload_path(str(good)) == good.resolve()
-    with pytest.raises(ValueError):
+    with pytest.raises(mod.ToolError):
         mod._safe_upload_path("/etc/passwd")
     (tmp_path / "n.txt").write_text("x")
-    with pytest.raises(ValueError):
+    with pytest.raises(mod.ToolError):
         mod._safe_upload_path(str(tmp_path / "n.txt"))
     link = tmp_path / "l.png"
     link.symlink_to("/etc/passwd")
-    with pytest.raises(ValueError):
+    with pytest.raises(mod.ToolError):
         mod._safe_upload_path(str(link))
 
 
@@ -258,6 +258,8 @@ def _status_client(monkeypatch, mod, status):
     def handler(request):
         if request.url.path.endswith("/status"):
             return httpx.Response(200, json=status)
+        if request.url.path.endswith("/item_ids"):
+            return httpx.Response(200, json={"item_ids": []})
         pytest.fail(f"Unexpected request: {request.url.path}")
 
     return httpx.AsyncClient(base_url="http://invokeai.invalid", transport=httpx.MockTransport(handler))
