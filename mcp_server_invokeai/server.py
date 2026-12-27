@@ -9,6 +9,8 @@ import base64
 import json
 import logging
 import os
+import uuid
+import random
 import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal, Optional
@@ -72,6 +74,59 @@ CREATE_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=Fals
 http_client: Optional[httpx.AsyncClient] = None
 
 
+class InvokeAIAuth(httpx.Auth):
+    """Sign in to a multi-user InvokeAI and renew the token when it expires."""
+
+    # The body is read up front so a request can be sent again after signing in.
+    requires_request_body = True
+
+    def __init__(self, identifier: str, password: str):
+        self.identifier = identifier
+        self.password = password
+        self.token: Optional[str] = None
+
+    async def async_auth_flow(self, request: httpx.Request):
+        fresh = self.token is None
+        if fresh:
+            await self._read_token((yield self._login_request(request)))
+        request.headers["Authorization"] = f"Bearer {self.token}"
+        response = yield request
+        if response.status_code == 401 and not fresh:
+            await self._read_token((yield self._login_request(request)))
+            request.headers["Authorization"] = f"Bearer {self.token}"
+            yield request
+
+    def _login_request(self, request: httpx.Request) -> httpx.Request:
+        base = INVOKEAI_BASE_URL.rstrip("/")
+        return httpx.Request(
+            "POST", f"{base}/api/v1/auth/login",
+            json={"email": self.identifier, "password": self.password},
+            extensions=request.extensions,
+        )
+
+    async def _read_token(self, response: httpx.Response) -> None:
+        await response.aread()
+        try:
+            token = response.json()["token"] if response.is_success else None
+        except (ValueError, KeyError, TypeError):
+            token = None
+        if not isinstance(token, str) or not token:
+            self.token = None
+            raise ToolError("InvokeAI sign-in failed; check INVOKEAI_EMAIL and INVOKEAI_PASSWORD.")
+        self.token = token
+
+
+def _credentials() -> Optional[InvokeAIAuth]:
+    """Return the auth handler, or None for an InvokeAI without sign-in."""
+    identifier = os.environ.get("INVOKEAI_EMAIL", "")
+    password = os.environ.get("INVOKEAI_PASSWORD", "")
+    if not identifier and not password:
+        return None
+    if not identifier or not password:
+        raise ToolError("Set both INVOKEAI_EMAIL and INVOKEAI_PASSWORD, or neither.")
+    return InvokeAIAuth(identifier, password)
+
+
 def get_client() -> httpx.AsyncClient:
     """Get or create HTTP client."""
     global http_client
@@ -85,6 +140,7 @@ def get_client() -> httpx.AsyncClient:
             raise ToolError("INVOKEAI_BASE_URL must be an HTTP(S) URL without credentials, query or fragment.")
         http_client = httpx.AsyncClient(
             base_url=INVOKEAI_BASE_URL, timeout=REQUEST_TIMEOUT, trust_env=False,
+            auth=_credentials(),
         )
     return http_client
 
@@ -169,8 +225,8 @@ async def enqueue_graph(graph: dict, queue_id: str = DEFAULT_QUEUE_ID) -> dict:
     return response.json()
 
 
-async def _batch_output_image(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[str]:
-    """Return the image saved by this batch, or None if it cannot be determined.
+async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Optional[dict]:
+    """Return the image or video output saved by this batch, or None if it cannot be determined.
 
     The gallery is shared: on a server used by several people the newest image
     is not necessarily ours, so the answer is read from the batch's own queue item.
@@ -185,12 +241,13 @@ async def _batch_output_image(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -
         if item.get("batch_id") != batch_id:
             continue
         session = item.get("session", {})
-        prepared = session.get("source_prepared_mapping", {}).get("save_image", [])
+        prepared = session.get("source_prepared_mapping", {})
         results = session.get("results", {})
-        for node_id in prepared:
-            output = results.get(node_id, {})
-            if output.get("type") == "image_output":
-                return output["image"]["image_name"]
+        for source_id, output_type in (("save_image", "image_output"), ("save_video", "video_output")):
+            for node_id in prepared.get(source_id, []):
+                output = results.get(node_id, {})
+                if output.get("type") == output_type:
+                    return output
         return None
     return None
 
@@ -216,9 +273,9 @@ def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
     return [TextContent(
         type="text",
         text=(
-            f"The image is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
+            f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
             f"Batch ID: {exc.batch_id}\n\n"
-            f"Call get_generation_result with batch_id=\"{exc.batch_id}\" to wait for and fetch the image. "
+            f"Call get_generation_result with batch_id=\"{exc.batch_id}\" to wait for and fetch the result. "
             "Do not start a new generation."
         ),
     )]
@@ -245,7 +302,7 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
         failed_count = status_data.get("failed", 0)
         if failed_count > 0:
             raise ToolError(
-                f"Image generation failed with {failed_count} failed item(s). "
+                f"Generation failed with {failed_count} failed item(s). "
                 "Check the InvokeAI logs for model or GPU errors."
             )
 
@@ -254,14 +311,11 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
         total = status_data.get("total", 0)
 
         if completed == total and total > 0:
-            image_name = await _batch_output_image(batch_id, queue_id)
-            if image_name is not None:
-                return {
-                    "batch_id": batch_id,
-                    "status": "completed",
-                    "result": {"outputs": {"save_image": {"type": "image_output", "image": {"image_name": image_name}}}},
-                }
-            raise ToolError("The batch completed without an identifiable output image; inspect the InvokeAI queue item.")
+            output = await _batch_output(batch_id, queue_id)
+            if output is not None:
+                node_id = "save_video" if output["type"] == "video_output" else "save_image"
+                return {"batch_id": batch_id, "status": "completed", "result": {"outputs": {node_id: output}}}
+            raise ToolError("The batch completed without an identifiable output; inspect the InvokeAI queue item.")
 
         # Out of budget: the job is still running, so say so instead of failing.
         elapsed = loop.time() - start_time
@@ -998,6 +1052,95 @@ async def _resolve_image(image_path: str) -> str:
     return image_path
 
 
+async def _wan_model(model_type: str, expert: Optional[str] = None) -> dict:
+    """Find the installed Wan 2.2 A14B component for one graph node."""
+    for model in await list_models(model_type):
+        if model_type != "wan_t5_encoder" and model.get("base") != "wan":
+            continue
+        if expert and model.get("expert") != expert:
+            continue
+        if model_type == "main" and model.get("variant") != "i2v_a14b":
+            continue
+        return {k: model[k] for k in ("key", "hash", "name", "base", "type")}
+    role = f"{expert}-noise {model_type}" if expert else model_type
+    raise ToolError(f"InvokeAI has no Wan 2.2 image-to-video model for: {role}.")
+
+
+async def create_video_graph(
+    image_name: str, prompt: str, width: int, height: int, num_frames: int,
+    steps: int, seed: int, fps: int,
+) -> dict:
+    """Wan 2.2 A14B image-to-video with the step-distilled LoRA pair (guidance 1)."""
+    nodes = {
+        "load": {
+            "type": "wan_model_loader",
+            "model": await _wan_model("main", "high"),
+            "transformer_low_noise_model": await _wan_model("main", "low"),
+            "vae_model": await _wan_model("vae"),
+            "wan_t5_encoder_model": await _wan_model("wan_t5_encoder"),
+        },
+        "lora_high": {"type": "wan_lora_loader", "lora": await _wan_model("lora", "high"), "weight": 1.0},
+        "lora_low": {"type": "wan_lora_loader", "lora": await _wan_model("lora", "low"), "weight": 1.0},
+        "prompt": {"type": "wan_text_encoder", "prompt": prompt},
+        "ref": {
+            "type": "wan_ref_image_encoder", "image": {"image_name": image_name},
+            "width": width, "height": height, "num_frames": num_frames,
+        },
+        "denoise": {
+            "type": "wan_video_denoise", "width": width, "height": height, "num_frames": num_frames,
+            "steps": steps, "guidance_scale": 1.0, "guidance_scale_low_noise": 1.0, "seed": seed,
+        },
+        "save_video": {"type": "wan_l2v", "fps": fps},
+    }
+    for node_id, node in nodes.items():
+        node["id"] = node_id
+        node["is_intermediate"] = node_id != "save_video"
+    links = (
+        ("load", "transformer", "lora_high", "transformer"),
+        ("lora_high", "transformer", "lora_low", "transformer"),
+        ("lora_low", "transformer", "denoise", "transformer"),
+        ("load", "wan_t5_encoder", "prompt", "wan_t5_encoder"),
+        ("prompt", "conditioning", "denoise", "positive_conditioning"),
+        ("load", "vae", "ref", "vae"),
+        ("ref", "ref_image", "denoise", "ref_image"),
+        ("denoise", "latents", "save_video", "latents"),
+        ("load", "vae", "save_video", "vae"),
+    )
+    return {
+        "id": str(uuid.uuid4()),
+        "nodes": nodes,
+        "edges": [
+            {"source": {"node_id": a, "field": b}, "destination": {"node_id": c, "field": d}}
+            for a, b, c, d in links
+        ],
+    }
+
+
+async def generate_video(
+    image_path: Annotated[str, Field(description="image_name of a previous generation, or a path to the first frame on the server", min_length=1, max_length=4096)],
+    prompt: Annotated[str, Field(description="What should move and how", min_length=1, max_length=10000)],
+    width: Annotated[int, Field(description="Video width in pixels", ge=256, le=1280, multiple_of=16)] = 832,
+    height: Annotated[int, Field(description="Video height in pixels", ge=256, le=1280, multiple_of=16)] = 480,
+    num_frames: Annotated[int, Field(description="Frame count, 4n+1 (33 = about 2 s at 16 fps)", ge=5, le=81)] = 33,
+    fps: Annotated[int, Field(description="Frames per second", ge=8, le=30)] = 16,
+    steps: Annotated[int, Field(description="Denoising steps (the installed LoRA is made for 4)", ge=2, le=20)] = 4,
+    seed: Annotated[Optional[int], Field(description="Random seed for reproducibility (optional)", ge=0, le=4294967295)] = None,
+) -> str:
+    if (num_frames - 1) % 4:
+        raise ToolError("num_frames must be 4n+1, for example 17, 33, 49, 65 or 81.")
+    logger.info("Queuing a video")
+    graph = await create_video_graph(
+        await _resolve_image(image_path), prompt, width, height, num_frames, steps,
+        random.randrange(2**32) if seed is None else seed, fps,
+    )
+    batch_id = (await enqueue_graph(graph))["batch"]["batch_id"]
+    return (
+        f"Video generation queued. It usually takes many minutes.\n\nBatch ID: {batch_id}\n\n"
+        f"Call get_generation_result with batch_id=\"{batch_id}\" to check for the video. "
+        "Do not queue it again."
+    )
+
+
 @mcp.tool(
     title="Get Queue Status",
     description="Get the status of the InvokeAI processing queue.",
@@ -1035,8 +1178,8 @@ async def list_models_tool(
     name="get_generation_result",
     title="Get Generation Result",
     description=(
-        "Wait for and fetch the image of a generation that generate_image, img2img or upscale_image "
-        "reported as still running. Pass the batch_id they returned; repeat the call while it is still pending."
+        "Wait for and fetch the result of a video queued by generate_video, or of an image that generate_image, "
+        "img2img or upscale_image reported as still running. Pass the batch_id they returned; repeat the call while it is still pending."
     ),
     annotations=READ_ONLY_ANNOTATIONS,
 )
@@ -1050,6 +1193,14 @@ async def get_generation_result(
     except GenerationPending as pending:
         return _pending_result(pending)
     for output in completed.get("result", {}).get("outputs", {}).values():
+        if output.get("type") == "video_output":
+            video_name = output["video"]["video_name"]
+            video_url = urljoin(INVOKEAI_BASE_URL, f"/api/v1/videos/i/{quote(video_name, safe='')}/full")
+            return [TextContent(type="text", text=_bounded_output(
+                f"Video generated successfully!\n\nBatch ID: {batch_id}\nVideo Name: {video_name}\n"
+                f"Size: {output.get('width')}x{output.get('height')}, {output.get('num_frames')} frames\n\n"
+                f"Video URL (needs an InvokeAI sign-in): {video_url}"
+            ))]
         if output.get("type") == "image_output":
             image_name = output["image"]["image_name"]
             image_url = await get_image_url(image_name)
@@ -1171,6 +1322,11 @@ async def upscale_image_tool(
 
 
 if not READ_ONLY:
+    mcp.tool(
+        name="generate_video", title="Generate Video",
+        description="Queue a short video that animates a start image (Wan 2.2 image-to-video). Returns a batch ID at once; fetch the result later with get_generation_result.",
+        annotations=CREATE_ANNOTATIONS,
+    )(generate_video)
     mcp.tool(
         name="generate_image", title="Generate Image",
         description="Generate an image from a text prompt using InvokeAI (enqueues a job and creates a new image). Returns the generated image URL.",

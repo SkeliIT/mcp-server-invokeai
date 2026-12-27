@@ -27,6 +27,7 @@ Thumbs.db
 
 # Test files
 test_*.py
+!tests/test_*.py
 test_*.json
 *_test.py
 *_test_*.json

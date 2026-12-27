@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `INVOKEAI_EMAIL` and `INVOKEAI_PASSWORD` sign in to a multi-user InvokeAI;
+  the token is renewed when it expires.
+- `generate_video` tool (Wan 2.2 image-to-video): queues the job and returns its
+  `batch_id`; `get_generation_result` then returns the video URL (opening it
+  requires an InvokeAI sign-in).
 - `get_generation_result` tool; generations still running when
   `INVOKEAI_GENERATION_TIMEOUT` (default now 240 s) expires return their
   `batch_id` as a non-error result instead of failing, so slow jobs no longer

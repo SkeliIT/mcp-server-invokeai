@@ -109,6 +109,8 @@ pip install -e .
 | Variable               | Default                               | Secret | Purpose                                                                                                            |
 | ---------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------ |
 | `INVOKEAI_BASE_URL`    | `http://127.0.0.1:9090`               | No     | HTTP(S) API URL; no credentials, query or fragment. Local/private addresses are intentional for InvokeAI.          |
+| `INVOKEAI_EMAIL`       | —                                     | No     | Sign-in name for an InvokeAI in multi-user mode; set together with the password. Give each user their own account. |
+| `INVOKEAI_PASSWORD`    | —                                     | No     | Password of that account (secret). The token is renewed automatically when it expires.                            |
 | `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
 | `INVOKEAI_REQUEST_TIMEOUT` | `120`                             | No     | Seconds allowed for one InvokeAI API request (`0 <` value `<= 86400`).                                             |
@@ -197,6 +199,7 @@ After registration, restart Claude Code or start a new conversation to access th
 | `list_models`      | READ_ONLY        | Yes       | No          | Yes        | Yes        |
 | `get_queue_status` | READ_ONLY        | Yes       | No          | Yes        | Yes        |
 | `get_generation_result` | READ_ONLY   | Yes       | No          | Yes        | Yes        |
+| `generate_video`   | CREATE           | No        | No          | No         | Yes        |
 | `generate_image`   | CREATE           | No        | No          | No         | Yes        |
 | `img2img`          | CREATE           | No        | No          | No         | Yes        |
 | `upscale_image`    | CREATE           | No        | No          | No         | Yes        |
@@ -204,6 +207,17 @@ After registration, restart Claude Code or start a new conversation to access th
 Image tools enqueue jobs and create new images; they never replace or delete
 the source image. No destructive tools exist, so the companion need not force
 read-only mode by default.
+
+#### `generate_video`
+
+Queue a short video that animates a start image (Wan 2.2 A14B image-to-video) and
+return its `batch_id` at once; fetch the result with `get_generation_result`.
+`image_path` is the name of an image in InvokeAI or a file on the server;
+`prompt` describes the movement. Defaults: 832×480, 33 frames at 16 fps, 4 steps.
+
+InvokeAI needs the Wan 2.2 I2V high and low noise models, both step-distilled
+LoRAs, the Wan VAE and the UMT5 encoder. The returned video URL requires an
+InvokeAI sign-in.
 
 #### `generate_image`
 
