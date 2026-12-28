@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- ControlNet in `generate_image` and `img2img`: optional `controlnets` list (up to 3)
+  with preprocessing inside InvokeAI; the answer names every ControlNet used.
 - Optional temporary download links for finished videos switched on by the operator in
   `/etc/mcp-server-invokeai/share.json`.
   Only MP4 files are published, links are reused per account, 2 GiB in total.

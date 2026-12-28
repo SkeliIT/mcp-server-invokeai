@@ -31,7 +31,7 @@ from fastmcp.server.dependencies import get_context
 from mcp.types import (
     BlobResourceContents, EmbeddedResource, ImageContent, ResourceLink, TextContent, ToolAnnotations,
 )
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from mcp_server_invokeai import media
 from mcp_server_invokeai import share
@@ -728,7 +728,8 @@ async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Opti
         for node_id in prepared.get(source_id, []):
             output = results.get(node_id, {})
             if output.get("type") == output_type:
-                return output
+                note = _controlnet_note(session.get("graph") or {})
+                return {**output, "controlnet_note": note} if note else output
     return None
 
 
@@ -752,7 +753,7 @@ class GenerationPending(Exception):
         self.status = status or {}
 
 
-def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
+def _pending_result(exc: GenerationPending, note: str = "") -> list[TextContent | ImageContent]:
     """A non-error answer telling the caller how to collect a still-running job."""
     progress = ""
     if exc.status.get("total"):
@@ -767,6 +768,7 @@ def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
             f"Batch ID: {exc.batch_id}\n\n"
             f"The job is running: call get_generation_result with batch_id=\"{exc.batch_id}\" again to wait for "
             "and fetch the result. Do not queue it again."
+            f"{note}"
         ),
     )]
 
@@ -977,6 +979,76 @@ async def default_model_key() -> str:
     raise ToolError("No suitable model found (need an sd-1 or sdxl main model)")
 
 
+# preprocess value -> InvokeAI node that turns a picture into a control image (checked against 7.0.1)
+CONTROL_PREPROCESSORS = {
+    "canny": "canny_edge_detection",
+    "depth": "depth_anything_depth_estimation",
+    "openpose": "dw_openpose_detection",
+    "hed": "hed_edge_detection",
+    "pidi": "pidi_edge_detection",
+    "lineart": "lineart_edge_detection",
+    "lineart_anime": "lineart_anime_edge_detection",
+    "mlsd": "mlsd_detection",
+    "normal": "normal_map",
+    "shuffle": "content_shuffle",
+    "face": "mediapipe_face_detection",
+    "color": "color_map",
+}
+CONTROLNET_BASES = ("sd-1", "sd-2", "sdxl")  # what InvokeAI's `controlnet` node takes
+MAX_CONTROLNETS = 3
+
+
+def _add_controlnets(graph: dict, controlnets: list[dict]) -> None:
+    """Add preprocessors and ControlNet nodes and feed them to denoise through one collector."""
+    nodes, edges = graph["nodes"], graph["edges"]
+
+    def connect(source: str, field: str, destination: str, target: str) -> None:
+        edges.append({
+            "source": {"node_id": source, "field": field},
+            "destination": {"node_id": destination, "field": target},
+        })
+
+    nodes["control_collect"] = {"type": "collect", "id": "control_collect", "is_intermediate": True}
+    for index, control in enumerate(controlnets):
+        node_id = f"controlnet_{index}"
+        node = nodes[node_id] = {
+            "type": "controlnet",
+            "id": node_id,
+            "control_model": control["model"],
+            "control_weight": control["weight"],
+            "begin_step_percent": control["begin"],
+            "end_step_percent": control["end"],
+            "control_mode": control["control_mode"],
+            # InvokeAI scales the picture to the output size; cropping keeps its proportions.
+            "resize_mode": "crop_resize",
+            "is_intermediate": True,
+        }
+        picture = {"image_name": control["image_name"]}
+        if control["preprocess"] == "none":
+            node["image"] = picture
+        else:
+            preprocessor = f"control_preprocess_{index}"
+            nodes[preprocessor] = {
+                "type": CONTROL_PREPROCESSORS[control["preprocess"]],
+                "id": preprocessor,
+                "image": picture,
+                "is_intermediate": True,
+            }
+            connect(preprocessor, "image", node_id, "image")
+        connect(node_id, "control", "control_collect", "item")
+    connect("control_collect", "collection", "denoise", "control")
+
+
+def _controlnet_note(graph: dict) -> str:
+    """Name, key and base of every ControlNet in a graph; empty when it has none."""
+    lines = []
+    for node_id, node in sorted((graph.get("nodes") or {}).items()):
+        if node.get("type") == "controlnet":
+            model = node.get("control_model") or {}
+            lines.append(f"ControlNet: {model.get('name')} (key {model.get('key')}, base {model.get('base')})")
+    return "\n\n" + "\n".join(lines) if lines else ""
+
+
 async def create_text2img_graph(
     prompt: str,
     negative_prompt: str = "",
@@ -989,7 +1061,8 @@ async def create_text2img_graph(
     steps: int = 30,
     cfg_scale: float = 7.5,
     scheduler: str = "euler",
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    controlnets: Optional[list[dict]] = None,
 ) -> dict:
     """Create a text-to-image generation graph with optional LoRA and VAE support."""
 
@@ -1229,6 +1302,8 @@ async def create_text2img_graph(
         "nodes": nodes,
         "edges": edges
     }
+    if controlnets:
+        _add_controlnets(graph, controlnets)
 
     return graph
 
@@ -1245,7 +1320,8 @@ async def create_img2img_graph(
     steps: int = 30,
     cfg_scale: float = 7.5,
     scheduler: str = "euler",
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    controlnets: Optional[list[dict]] = None,
 ) -> dict:
     """Create an image-to-image generation graph with optional LoRA and VAE support."""
 
@@ -1515,6 +1591,8 @@ async def create_img2img_graph(
         "nodes": nodes,
         "edges": edges
     }
+    if controlnets:
+        _add_controlnets(graph, controlnets)
 
     return graph
 
@@ -1620,6 +1698,102 @@ IdempotencyKey = Annotated[Optional[str], Field(
     ),
     min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN,
 )]
+
+
+class ControlNetSpec(BaseModel):
+    """One ControlNet applied to the generation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_key: str = Field(
+        description=(
+            "Key of an installed ControlNet (list_models with model_type='controlnet'). Its base must equal "
+            "the main model's base (sd-1, sd-2 or sdxl), and it must be trained for the chosen preprocess."
+        ),
+        min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN,
+    )
+    image: str = Field(
+        description="Source of the control picture: an InvokeAI image_name or a path to an image file on the server",
+        min_length=1, max_length=4096,
+    )
+    preprocess: Literal[("none", *CONTROL_PREPROCESSORS)] = Field(
+        default="none",
+        description=(
+            "How InvokeAI turns the picture into a control image. depth: keeps the spatial layout of a scene, "
+            "e.g. to hold it consistent between video keyframes. canny: follows edges and outlines, e.g. of a "
+            "sketch. openpose: copies the body pose and only makes sense for people or human-like figures. "
+            "none: the picture already is a control image (a depth map, edge map or pose skeleton)."
+        ),
+    )
+    weight: float = Field(default=1.0, description="How strongly the control applies", ge=0.0, le=2.0)
+    begin: float = Field(default=0.0, description="Fraction of the denoising steps at which control starts", ge=0.0, le=1.0)
+    end: float = Field(default=1.0, description="Fraction of the steps at which control stops; greater than begin", ge=0.0, le=1.0)
+    control_mode: Literal["balanced", "more_prompt", "more_control"] = Field(
+        default="balanced", description="Which wins when the prompt and the control picture disagree",
+    )
+
+
+ControlNets = Annotated[
+    Optional[Annotated[list[ControlNetSpec], Field(max_length=MAX_CONTROLNETS)]],
+    Field(description=(
+        f"Up to {MAX_CONTROLNETS} ControlNets that make the result follow the layout, edges or pose of a picture. "
+        "The result keeps the requested size; a control picture with other proportions is center-cropped."
+    )),
+]
+
+
+async def _check_controlnets(specs: list[ControlNetSpec], model_key: Optional[str]) -> tuple[str, list[dict]]:
+    """Refuse a bad request before anything is uploaded or queued.
+
+    Returns the main model's key, so that the check and the graph use the same model.
+    """
+    for spec in specs:
+        if spec.begin >= spec.end:
+            raise ToolError(f"ControlNet begin ({spec.begin:g}) must be lower than end ({spec.end:g})")
+        if "/" in spec.image or "\\" in spec.image:
+            _safe_upload_path(spec.image)
+
+    model_key = model_key or await default_model_key()
+    base = (await get_model_info(model_key) or {}).get("base")
+    if base not in CONTROLNET_BASES:
+        raise ToolError(f"ControlNet needs an sd-1, sd-2 or sdxl main model; {model_key} has base {base}")
+
+    checked = []
+    for spec in specs:
+        try:
+            info = await get_model_info(spec.model_key)
+        except InvokeAIHTTPError as exc:
+            if exc.status_code != 404:
+                raise
+            info = None
+        if not info:
+            raise ToolError(
+                f"ControlNet model {spec.model_key} not found; see list_models with model_type='controlnet'"
+            )
+        if info.get("type") != "controlnet":
+            raise ToolError(f"Model {spec.model_key} is of type {info.get('type')}, not controlnet")
+        if any(info.get(field) is None for field in ("key", "hash", "name", "base")):
+            raise ToolError(f"ControlNet model {spec.model_key} has incomplete model information")
+        if info["base"] != base:
+            raise ToolError(
+                f"ControlNet {info['name']} is for {info['base']}, but the main model {model_key} is {base}; "
+                "choose a ControlNet of the same base or pass another model_key"
+            )
+        checked.append({
+            "model": {field: info[field] for field in ("key", "hash", "name", "base", "type")},
+            **spec.model_dump(exclude={"model_key"}),
+        })
+    return model_key, checked
+
+
+async def _upload_control_images(checked: list[dict]) -> list[dict]:
+    uploaded: dict[str, str] = {}  # one upload per file, however many ControlNets read it
+    for control in checked:
+        picture = control.pop("image")
+        if picture not in uploaded:
+            uploaded[picture] = await _resolve_image(picture)
+        control["image_name"] = uploaded[picture]
+    return checked
 
 
 async def _run_graph(graph: dict, tool: str, idempotency_key: Optional[str] = None) -> tuple[str, Optional[str]]:
@@ -1864,6 +2038,7 @@ async def get_generation_result(
                     text=_bounded_output(
                         f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\n"
                         f"Image URL (internal network only): {image_url}\n\nYou can view the image at (internal network only): {_view_url(image_name)}"
+                        f"{output.get('controlnet_note', '')}"
                     ),
                 ),
             ]
@@ -1887,21 +2062,27 @@ async def generate_image(
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     idempotency_key: IdempotencyKey = None,
+    controlnets: ControlNets = None,
 ) -> list[TextContent | ImageContent]:
     existing = await _lookup("generate_image", idempotency_key)
     if existing:
         return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Generating an image")
+    control = {}
+    if controlnets:
+        model_key, checked = await _check_controlnets(controlnets, model_key)
+        control["controlnets"] = await _upload_control_images(checked)
     graph = await create_text2img_graph(
         prompt=prompt, negative_prompt=negative_prompt, model_key=model_key,
         lora_key=lora_key, lora_weight=lora_weight, vae_key=vae_key,
         width=width, height=height, steps=steps, cfg_scale=cfg_scale,
-        scheduler=scheduler, seed=seed,
+        scheduler=scheduler, seed=seed, **control,
     )
+    note = _controlnet_note(graph)
     try:
         batch_id, image_name = await _run_graph(graph, "generate_image", idempotency_key)
     except GenerationPending as pending:
-        return _pending_result(pending)
+        return _pending_result(pending, note)
     if image_name is None:
         raise ToolError("Image generation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(image_name)
@@ -1910,7 +2091,7 @@ async def generate_image(
             type="text",
             text=_bounded_output(
                 f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\nImage URL (internal network only): {image_url}\n\n"
-                f"You can view the image at (internal network only): {_view_url(image_name)}"
+                f"You can view the image at (internal network only): {_view_url(image_name)}{note}"
             ),
         ),
         await _image_content(image_name),
@@ -1932,22 +2113,28 @@ async def img2img(
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     idempotency_key: IdempotencyKey = None,
+    controlnets: ControlNets = None,
 ) -> list[TextContent | ImageContent]:
     existing = await _lookup("img2img", idempotency_key)
     if existing:
         return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Transforming an image")
+    checked = []
+    if controlnets:
+        model_key, checked = await _check_controlnets(controlnets, model_key)
     image_name = await _resolve_image(image_path)
+    control = {"controlnets": await _upload_control_images(checked)} if checked else {}
     graph = await create_img2img_graph(
         image_name=image_name, prompt=prompt, negative_prompt=negative_prompt,
         strength=strength, model_key=model_key, lora_key=lora_key,
         lora_weight=lora_weight, vae_key=vae_key, steps=steps,
-        cfg_scale=cfg_scale, scheduler=scheduler, seed=seed,
+        cfg_scale=cfg_scale, scheduler=scheduler, seed=seed, **control,
     )
+    note = _controlnet_note(graph)
     try:
         batch_id, result_name = await _run_graph(graph, "img2img", idempotency_key)
     except GenerationPending as pending:
-        return _pending_result(pending)
+        return _pending_result(pending, note)
     if result_name is None:
         raise ToolError("Image transformation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(result_name)
@@ -1956,7 +2143,7 @@ async def img2img(
             type="text",
             text=_bounded_output(
                 f"Image transformation completed!\n\nBatch ID: {batch_id}\nOriginal: {image_name}\nResult: {result_name}\n"
-                f"Strength: {strength}\n\nImage URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(result_name)}"
+                f"Strength: {strength}\n\nImage URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(result_name)}{note}"
             ),
         ),
         await _image_content(result_name),

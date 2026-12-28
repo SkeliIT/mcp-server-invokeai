@@ -253,6 +253,7 @@ Generate images from text prompts with optional LoRA support.
 - `lora_key` (string, optional): LoRA model identifier for fine-tuned style control
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
+- `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
 
@@ -284,6 +285,7 @@ Transform existing images using text guidance with optional LoRA support.
 - `lora_key` (string, optional): LoRA model identifier for fine-tuned style control
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
+- `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
 
@@ -297,6 +299,74 @@ Prompt: professional polished logo, clean lines, modern aesthetic
 ```
 Transform logo.png with logomkrdsxl LoRA at strength 0.6 to make it more professional
 ```
+
+#### ControlNet
+
+`generate_image` and `img2img` take up to three ControlNets in `controlnets`. They
+make the result follow the layout, edges or pose of a picture, for example to keep
+a scene consistent between video keyframes (depth of one keyframe drives the next)
+or to turn a sketch into an image (canny). The preprocessing runs inside InvokeAI,
+in the same job.
+
+Example `generate_image` call (find the keys with `list_models` and
+`model_type: "controlnet"`):
+
+```json
+{
+  "prompt": "the same kitchen in the evening, warm light",
+  "model_key": "<SDXL main model key>",
+  "width": 1024,
+  "height": 576,
+  "controlnets": [
+    {
+      "model_key": "<SDXL depth ControlNet key>",
+      "image": "<image_name of the first keyframe>",
+      "preprocess": "depth",
+      "weight": 0.7,
+      "end": 0.8
+    }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `model_key` | required | Installed ControlNet of the same base as the main model |
+| `image` | required | InvokeAI `image_name` or a file on the server (same `INVOKEAI_UPLOAD_ROOT` rules and limits as `img2img`) |
+| `preprocess` | `none` | See the table below |
+| `weight` | 1.0 | Strength, 0–2 |
+| `begin`, `end` | 0, 1 | Part of the denoising steps the control is active in; `begin` < `end` |
+| `control_mode` | `balanced` | `balanced`, `more_prompt` or `more_control` |
+
+| `preprocess` | InvokeAI node | Use it for |
+| --- | --- | --- |
+| `none` | – | The picture already is a control image |
+| `depth` | `depth_anything_depth_estimation` | Spatial layout of a scene |
+| `canny` | `canny_edge_detection` | Sharp edges, sketches, technical shapes |
+| `openpose` | `dw_openpose_detection` | Body pose; only for people and human-like figures |
+| `hed`, `pidi` | `hed_edge_detection`, `pidi_edge_detection` | Soft edges, scribbles |
+| `lineart`, `lineart_anime` | `lineart_edge_detection`, `lineart_anime_edge_detection` | Line drawings |
+| `mlsd` | `mlsd_detection` | Straight lines: architecture, interiors |
+| `normal` | `normal_map` | Surface orientation |
+| `shuffle` | `content_shuffle` | Colours and content, not composition |
+| `face` | `mediapipe_face_detection` | Face pose |
+| `color` | `color_map` | Colour layout |
+
+The output keeps the requested size (`img2img`: the size of the source image). A
+control picture with other proportions is center-cropped (`crop_resize`), not
+stretched.
+
+Limits:
+
+- The ControlNet must have the same base as the main model (`sd-1`, `sd-2` or
+  `sdxl`); FLUX and other bases are refused. The ControlNet must also be trained
+  for the chosen preprocessing, which the server cannot check.
+- `xinsir/controlnet-union-sdxl-1.0` is not properly supported by InvokeAI 7.0.1:
+  its `controlnet` node cannot select the control type and does not use the extra
+  weights of the union model. Install separate depth, canny and tile models instead.
+- The first use of a preprocessor may make InvokeAI download its model.
+- The response text names every ControlNet used (name, key, base). Control images
+  are not returned.
 
 #### `upscale_image`
 
