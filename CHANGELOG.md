@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `invokeai-video` skill: measured render times, waiting guidance, start-frame model
+  choice and publishing a video to Mastodon.
+
 ### Added
 - `upload_image`: send an image (base64, optional `sha256`) from the client and get its
   `image_name` for `generate_video`, `img2img` and `upscale_image`.
