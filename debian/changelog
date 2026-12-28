@@ -1,7 +1,13 @@
 mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
 
+  * ControlNet (up to 3, with InvokeAI preprocessors) in generate_image and
+    img2img.
+  * Report the current step and an estimated time left of a running video.
+  * Publish only MP4 videos, reuse a download link only for the same account
+    and cap the share directory at 2 GiB.
   * Optional temporary download links for finished videos
-    (INVOKEAI_SHARE_DIR, INVOKEAI_SHARE_URL).
+    configured by the operator in /etc/mcp-server-invokeai/share.json.
+  * New tool upload_image: send an image from the client as base64.
   * Align package, module and entry point naming; retain legacy compatibility.
   * Add canonical server.json with stable UUID and introspected tool schemas.
   * Validate inputs, bound responses and redact backend transport errors.

@@ -120,10 +120,6 @@ pip install -e .
 | `INVOKEAI_MAX_WAIT_SECONDS` | `25`                          | No     | Longest time one tool call waits for a job; longer `wait_seconds` and `INVOKEAI_GENERATION_TIMEOUT` are shortened to it. |
 | `INVOKEAI_MAX_INLINE_BYTES` | `524288`                      | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
 | `INVOKEAI_MAX_RESPONSE_BYTES` | `983040`                    | No     | Largest whole tool or `resources/read` response, at least `262144`. See "Size limits". |
-| `INVOKEAI_SHARE_DIR` | — | No | Directory for temporary download copies of finished videos, published by your web server; empty switches download links off. See "Download links". |
-| `INVOKEAI_SHARE_URL` | — | No | Public http(s) URL under which INVOKEAI_SHARE_DIR is served; required together with it. |
-| `INVOKEAI_SHARE_TTL_HOURS` | `24` | No | Hours a download link stays valid; expired copies are removed. |
-| `INVOKEAI_SHARE_MAX_BYTES` | `536870912` | No | Largest file in bytes copied for a download link. |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
@@ -221,10 +217,19 @@ After registration, restart Claude Code or start a new conversation to access th
 | `generate_image`   | CREATE           | No        | No          | No         | Yes        |
 | `img2img`          | CREATE           | No        | No          | No         | Yes        |
 | `upscale_image`    | CREATE           | No        | No          | No         | Yes        |
+| `upload_image`     | CREATE           | No        | No          | No         | Yes        |
 
 Image tools enqueue jobs and create new images; they never replace or delete
 the source image. No destructive tools exist, so the companion need not force
 read-only mode by default.
+
+#### `upload_image`
+
+Upload an image that is not on the server's disk, and get the `image_name` to pass as
+`image_path` to `generate_video`, `img2img` or `upscale_image`. `data_base64` is the
+file (PNG, JPEG or WebP, at most 2 MiB) without a `data:` prefix. With the optional
+`sha256` a file damaged on the way is refused. A model that writes the base64 itself
+pays for it in tokens, so send a small copy.
 
 #### `generate_video`
 
@@ -269,6 +274,7 @@ Generate images from text prompts with optional LoRA support.
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
 - `idempotency_key` (string, optional): Retry key, see [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
+- `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
 
@@ -301,6 +307,7 @@ Transform existing images using text guidance with optional LoRA support.
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
 - `idempotency_key` (string, optional): Retry key, see [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
+- `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
 
@@ -314,6 +321,74 @@ Prompt: professional polished logo, clean lines, modern aesthetic
 ```
 Transform logo.png with logomkrdsxl LoRA at strength 0.6 to make it more professional
 ```
+
+#### ControlNet
+
+`generate_image` and `img2img` take up to three ControlNets in `controlnets`. They
+make the result follow the layout, edges or pose of a picture, for example to keep
+a scene consistent between video keyframes (depth of one keyframe drives the next)
+or to turn a sketch into an image (canny). The preprocessing runs inside InvokeAI,
+in the same job.
+
+Example `generate_image` call (find the keys with `list_models` and
+`model_type: "controlnet"`):
+
+```json
+{
+  "prompt": "the same kitchen in the evening, warm light",
+  "model_key": "<SDXL main model key>",
+  "width": 1024,
+  "height": 576,
+  "controlnets": [
+    {
+      "model_key": "<SDXL depth ControlNet key>",
+      "image": "<image_name of the first keyframe>",
+      "preprocess": "depth",
+      "weight": 0.7,
+      "end": 0.8
+    }
+  ]
+}
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `model_key` | required | Installed ControlNet of the same base as the main model |
+| `image` | required | InvokeAI `image_name` or a file on the server (same `INVOKEAI_UPLOAD_ROOT` rules and limits as `img2img`) |
+| `preprocess` | `none` | See the table below |
+| `weight` | 1.0 | Strength, 0–2 |
+| `begin`, `end` | 0, 1 | Part of the denoising steps the control is active in; `begin` < `end` |
+| `control_mode` | `balanced` | `balanced`, `more_prompt` or `more_control` |
+
+| `preprocess` | InvokeAI node | Use it for |
+| --- | --- | --- |
+| `none` | – | The picture already is a control image |
+| `depth` | `depth_anything_depth_estimation` | Spatial layout of a scene |
+| `canny` | `canny_edge_detection` | Sharp edges, sketches, technical shapes |
+| `openpose` | `dw_openpose_detection` | Body pose; only for people and human-like figures |
+| `hed`, `pidi` | `hed_edge_detection`, `pidi_edge_detection` | Soft edges, scribbles |
+| `lineart`, `lineart_anime` | `lineart_edge_detection`, `lineart_anime_edge_detection` | Line drawings |
+| `mlsd` | `mlsd_detection` | Straight lines: architecture, interiors |
+| `normal` | `normal_map` | Surface orientation |
+| `shuffle` | `content_shuffle` | Colours and content, not composition |
+| `face` | `mediapipe_face_detection` | Face pose |
+| `color` | `color_map` | Colour layout |
+
+The output keeps the requested size (`img2img`: the size of the source image). A
+control picture with other proportions is center-cropped (`crop_resize`), not
+stretched.
+
+Limits:
+
+- The ControlNet must have the same base as the main model (`sd-1`, `sd-2` or
+  `sdxl`); FLUX and other bases are refused. The ControlNet must also be trained
+  for the chosen preprocessing, which the server cannot check.
+- `xinsir/controlnet-union-sdxl-1.0` is not properly supported by InvokeAI 7.0.1:
+  its `controlnet` node cannot select the control type and does not use the extra
+  weights of the union model. Install separate depth, canny and tile models instead.
+- The first use of a preprocessor may make InvokeAI download its model.
+- The response text names every ControlNet used (name, key, base). Control images
+  are not returned.
 
 #### `upscale_image`
 
@@ -422,21 +497,47 @@ and rewrites the `resource_link` in tool answers the same way, so read the
 URI exactly as the answer gives it; do not build it from the template.
 Checked on 2026-12-27: a 224 KB video read through the aggregate.
 
+### Progress of a running job
+
+When the wait ends before the result, the answer says how long the job has been
+running and the percentage of InvokeAI's **current step** (not of the whole job).
+For videos it adds a rough time left, taken from up to five videos finished
+earlier on the same InvokeAI and scaled by size, length and steps. Without any
+such video, or when the job already takes longer, it says the time is unknown.
+
 ### Download links
 
 An embedded file is limited to about half a megabyte and not every client can
-save it. With `INVOKEAI_SHARE_DIR` and `INVOKEAI_SHARE_URL` set, a finished video
-is also copied to `<dir>/<random code>/<video name>` and the answer of
-`generate_video` / `get_generation_result` contains
+save it. The operator can have a finished video also copied to
+`<dir>/<random code>/<video name>`; the answer of
+`generate_video` / `get_generation_result` then contains
 `<url>/<random code>/<video name>`: the original file, downloadable in a browser
 from anywhere.
 
+It is switched on by `/etc/mcp-server-invokeai/share.json`, deliberately not by
+environment variables, so that users of a multi-user gateway cannot enable it.
+Only videos from the listed InvokeAI addresses are published:
+
+```json
+{
+  "directory": "/var/lib/invokeai-share",
+  "url": "https://mcp.example.com/invokeai-files",
+  "invokeai_urls": ["http://invokeai.example.lan:9090"],
+  "ttl_hours": 24,
+  "max_bytes": 536870912
+}
+```
+
 **Anyone who has the link can download the file, without signing in,** until it
-expires (`INVOKEAI_SHARE_TTL_HOURS`, 24). While both variables are set, a link is
-made for every finished video a caller asks about; there is no per-call opt-out
-yet. The link goes into the tool answer and so into the model's context and any
-saved chat history. The server removes expired copies when
+expires (`ttl_hours`, 24). While sharing is enabled, a link is made for every
+finished video a caller asks about; there is no per-call opt-out yet. The link
+goes into the tool answer and so into the model's context and any saved chat
+history. The server removes expired copies when
 it next creates a link; run a timer too if they must disappear on time.
+
+Only MP4 files are published, a link is reused only for the same InvokeAI URL and
+account, and all copies together may take at most 2 GiB. Let the web server serve
+`*.mp4` only.
 
 The server does not serve HTTP itself. The files are world-readable so that the
 web server can read them; restrict the directory above them, for example:
@@ -451,7 +552,10 @@ Alias /invokeai-files/ /var/lib/invokeai-share/
 <Directory /var/lib/invokeai-share>
     Options None
     AllowOverride None
-    Require all granted
+    Require all denied
+    <FilesMatch "\.mp4$">
+        Require all granted
+    </FilesMatch>
     Header set Content-Disposition attachment
     Header set X-Content-Type-Options nosniff
 </Directory>
@@ -469,7 +573,7 @@ upgrade they still validate answers against the old schema. A tool that once had
 a schema and answers without matching `structuredContent` fails in the client,
 even though the job was queued — and an agent then queues it again.
 
-`generate_video`, `generate_image`, `img2img`, `upscale_image`, `get_queue_status`
+`generate_video`, `generate_image`, `img2img`, `upscale_image`, `upload_image`, `get_queue_status`
 and `list_models` therefore always answer with `structuredContent`
 `{"result": "<the text of the answer>"}` next to the content blocks. Media are only
 in the content blocks. `get_generation_result` never had a schema and has none.
@@ -635,6 +739,7 @@ mcp-server-invokeai/
 ├── mcp_server_invokeai/      # Server implementation and CLI
 │   ├── server.py              # Tools, resources, InvokeAI client
 │   ├── media.py               # Video frame grid (ffmpeg)
+│   ├── estimate.py            # Time estimate of a running video job
 │   └── share.py               # Temporary download links
 ├── tests/                     # pytest suite, frozen output schemas in tests/data/
 ├── debian/                    # Debian packaging and DEP-8 smoke test

@@ -6,7 +6,9 @@ Provides tools for image generation using a local InvokeAI instance.
 
 import asyncio
 import base64
+import binascii
 import functools
+import hashlib
 import inspect
 import io
 import ipaddress
@@ -31,10 +33,10 @@ from fastmcp.server.dependencies import get_context
 from mcp.types import (
     BlobResourceContents, EmbeddedResource, ImageContent, ResourceLink, TextContent, ToolAnnotations,
 )
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from mcp_server_invokeai import media
-from mcp_server_invokeai.share import ShareStore
+from mcp_server_invokeai import estimate, share
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -106,10 +108,17 @@ MAX_INLINE_BYTES = _byte_limit(
     "INVOKEAI_MAX_INLINE_BYTES", os.environ.get("INVOKEAI_MAX_INLINE_BYTES"), 512 * 1024,
 )
 POLL_SECONDS = 2.0  # never ask InvokeAI about a batch more often than this
+PENDING_DETAILS_SECONDS = 5.0  # the most that reading step and history may add
 PROGRESS_SECONDS = 5.0  # nor send MCP progress more often than this
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+# An image sent by the client inside the tool call, decoded; the call carries it as base64.
+MAX_INLINE_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_INLINE_UPLOAD_CHARS = (MAX_INLINE_UPLOAD_BYTES + 2) // 3 * 4
+MAX_INLINE_UPLOAD_PIXELS = 40_000_000
+INLINE_UPLOAD_TYPES = {"PNG": ("upload.png", "image/png"), "JPEG": ("upload.jpg", "image/jpeg"),
+                       "WEBP": ("upload.webp", "image/webp")}
 MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024  # an answer of the InvokeAI API
 MAX_ERROR_CHARS = 500
 # Full-size download; a 4x upscale PNG is tens of megabytes. Only a preview is returned.
@@ -288,6 +297,8 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
                 body.extend(chunk)
             result = httpx.Response(
                 response.status_code, content=bytes(body), request=response.request,
+                # InvokeAI's clock, for running times
+                headers={k: response.headers[k] for k in ("date",) if k in response.headers},
             )
             try:
                 result.json()
@@ -420,11 +431,8 @@ def _resource_limit(uri: str) -> int:
     return min(MAX_INLINE_BYTES, room // 4 * 3)
 
 
-SHARES = ShareStore(
-    os.environ.get("INVOKEAI_SHARE_DIR", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_URL", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_TTL_HOURS", ""),
-    os.environ.get("INVOKEAI_SHARE_MAX_BYTES", ""),
+SHARES = share.from_config(
+    share.CONFIG_FILE, INVOKEAI_BASE_URL, f"{INVOKEAI_BASE_URL}\n{os.environ.get('INVOKEAI_EMAIL', '')}",
 )
 
 
@@ -731,7 +739,8 @@ async def _batch_output(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID) -> Opti
         for node_id in prepared.get(source_id, []):
             output = results.get(node_id, {})
             if output.get("type") == output_type:
-                return output
+                note = _controlnet_note(session.get("graph") or {})
+                return {**output, "controlnet_note": note} if note else output
     return None
 
 
@@ -748,14 +757,15 @@ async def _batch_failure(batch_id: str, queue_id: str) -> str:
 class GenerationPending(Exception):
     """The batch is still running in InvokeAI when the wait budget ran out."""
 
-    def __init__(self, batch_id: str, elapsed: float, status: dict | None = None):
+    def __init__(self, batch_id: str, elapsed: float, status: dict | None = None, details: str = ""):
         super().__init__(f"Batch {batch_id} still running after {elapsed:g} s")
         self.batch_id = batch_id
         self.elapsed = elapsed
         self.status = status or {}
+        self.details = details
 
 
-def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
+def _pending_result(exc: GenerationPending, note: str = "") -> list[TextContent | ImageContent]:
     """A non-error answer telling the caller how to collect a still-running job."""
     progress = ""
     if exc.status.get("total"):
@@ -766,10 +776,11 @@ def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
     return [TextContent(
         type="text",
         text=(
-            f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
+            f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}{exc.details}\n\n"
             f"Batch ID: {exc.batch_id}\n\n"
             f"The job is running: call get_generation_result with batch_id=\"{exc.batch_id}\" again to wait for "
             "and fetch the result. Do not queue it again."
+            f"{note}"
         ),
     )]
 
@@ -808,6 +819,70 @@ async def _denoising_step(batch_id: str, queue_id: str) -> str:
     except (ToolError, ValueError, TypeError, AttributeError):
         pass
     return ""
+
+
+async def _queue_item(queue_id: str, item_id: Any) -> tuple[dict, Optional[str]]:
+    response = await _request("GET", f"/api/v1/queue/{queue_id}/i/{int(item_id)}", timeout=5)
+    return response.json(), response.headers.get("date")
+
+
+async def _finished_videos(queue_id: str) -> list[tuple[float, float]]:
+    """(work, seconds) of up to 5 recently finished videos, looking at no more than 10 items."""
+    listed = (await _request(
+        "GET", f"/api/v1/queue/{queue_id}/item_ids", params={"order_dir": "DESC", "limit": 50}, timeout=5,
+    )).json().get("item_ids", [])[:50]
+    summaries = (await _request(
+        "POST", f"/api/v1/queue/{queue_id}/item_summaries_by_ids", json={"item_ids": listed}, timeout=5,
+    )).json()
+    history: list[tuple[float, float]] = []
+    finished = [s for s in summaries if s.get("status") == "completed" and estimate.duration(s)]
+    for summary in sorted(finished, key=lambda s: s.get("item_id", 0), reverse=True)[:10]:
+        item, _ = await _queue_item(queue_id, summary["item_id"])
+        work = estimate.video_work(item)
+        if work:
+            history.append((work, estimate.duration(summary)))
+            if len(history) == 5:
+                break
+    return history
+
+
+async def _pending_details(batch_id: str, queue_id: str) -> str:
+    """Current step and time estimate of a running batch; "" for whatever cannot be read."""
+    text = ""
+    try:
+        item_id = _ITEM_IDS.get(batch_id)
+        if item_id is None:
+            found = await _batch_item(batch_id, queue_id)
+            if found is None:
+                return ""
+            item_id = found.get("item_id")
+            _remember_item(batch_id, [item_id])
+        item, date = await _queue_item(queue_id, item_id)
+        ran = 0.0
+        if item.get("status") == "in_progress":
+            started = estimate.parse_time(item.get("started_at"))
+            if started:
+                ran = max(0.0, (estimate.server_now(date) - started).total_seconds())
+                text += f"\nRunning for {estimate.human(ran)}."
+            step = await _denoising_step(batch_id, queue_id)
+            if step:
+                text += f"\nCurrent step: {step} (of this step only, not of the whole job)."
+        elif item.get("status") == "pending":
+            text += "\nNot started yet; the estimate does not include the jobs queued ahead of it."
+        work = estimate.video_work(item)
+        if work:
+            history = await _finished_videos(queue_id)
+            expected = estimate.expected_seconds(work, history)
+            if expected is None:
+                text += "\nTime left: unknown, there is no finished video to compare with."
+            elif ran >= expected:
+                text += f"\nIt is taking longer than usual (about {estimate.human(expected)}); time left unknown."
+            else:
+                text += (f"\nEstimated time left: about {estimate.human(expected - ran)} "
+                         f"(rough, from {len(history)} finished video(s)).")
+    except (ToolError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        pass  # an estimate must never break the answer
+    return text
 
 
 async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
@@ -884,7 +959,11 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
         # Out of budget: the job is still running, so say so instead of failing.
         elapsed = loop.time() - start_time
         if elapsed + POLL_SECONDS > timeout:
-            raise GenerationPending(batch_id, round(elapsed), status_data)
+            try:
+                details = await asyncio.wait_for(_pending_details(batch_id, queue_id), PENDING_DETAILS_SECONDS)
+            except asyncio.TimeoutError:
+                details = ""
+            raise GenerationPending(batch_id, round(elapsed), status_data, details)
 
         if context is not None and (reported is None or loop.time() - reported >= PROGRESS_SECONDS):
             reported = loop.time()
@@ -942,15 +1021,37 @@ async def upload_image(image_path: str) -> str:
         mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".png": "image/png"}[
             Path(image_path).suffix.lower()
         ]
-        files = {'file': (os.path.basename(image_path), f, mime)}
-        response = await _request("POST",
-            "/api/v1/images/upload",
-            params={"image_category": "general", "is_intermediate": "false"},
-            files=files,
-        )
-        response.raise_for_status()
-        data = response.json()
-        return data["image_name"]
+        return await _upload(os.path.basename(image_path), f, mime)
+
+
+async def _upload(file_name: str, content: Any, mime: str) -> str:
+    response = await _request("POST",
+        "/api/v1/images/upload",
+        params={"image_category": "general", "is_intermediate": "false"},
+        files={"file": (file_name, content, mime)},
+    )
+    response.raise_for_status()
+    return response.json()["image_name"]
+
+
+def _inline_image(data_base64: str, sha256: Optional[str]) -> tuple[bytes, str, tuple[int, int]]:
+    """Decode and check an image sent by the client: the data, its format and size."""
+    try:
+        data = base64.b64decode(data_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ToolError("data_base64 is not valid base64; send only the encoded file, without a data: prefix.") from None
+    if len(data) > MAX_INLINE_UPLOAD_BYTES:
+        raise ToolError(f"The image is too large to upload (limit {MAX_INLINE_UPLOAD_BYTES} bytes); send a smaller copy.")
+    if sha256 and hashlib.sha256(data).hexdigest() != sha256.lower():
+        raise ToolError("The image does not match sha256: it was damaged on the way. Nothing was uploaded.")
+    try:
+        with Image.open(io.BytesIO(data), formats=list(INLINE_UPLOAD_TYPES)) as image:
+            if image.width * image.height > MAX_INLINE_UPLOAD_PIXELS:
+                raise ToolError("The image has too many pixels to upload; send a smaller copy.")
+            image.load()  # a truncated file fails here, not later in InvokeAI
+            return data, image.format, image.size
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise ToolError("The data is not a complete PNG, JPEG or WebP image. Nothing was uploaded.") from None
 
 
 async def list_models(model_type: str = "main") -> list:
@@ -980,6 +1081,76 @@ async def default_model_key() -> str:
     raise ToolError("No suitable model found (need an sd-1 or sdxl main model)")
 
 
+# preprocess value -> InvokeAI node that turns a picture into a control image (checked against 7.0.1)
+CONTROL_PREPROCESSORS = {
+    "canny": "canny_edge_detection",
+    "depth": "depth_anything_depth_estimation",
+    "openpose": "dw_openpose_detection",
+    "hed": "hed_edge_detection",
+    "pidi": "pidi_edge_detection",
+    "lineart": "lineart_edge_detection",
+    "lineart_anime": "lineart_anime_edge_detection",
+    "mlsd": "mlsd_detection",
+    "normal": "normal_map",
+    "shuffle": "content_shuffle",
+    "face": "mediapipe_face_detection",
+    "color": "color_map",
+}
+CONTROLNET_BASES = ("sd-1", "sd-2", "sdxl")  # what InvokeAI's `controlnet` node takes
+MAX_CONTROLNETS = 3
+
+
+def _add_controlnets(graph: dict, controlnets: list[dict]) -> None:
+    """Add preprocessors and ControlNet nodes and feed them to denoise through one collector."""
+    nodes, edges = graph["nodes"], graph["edges"]
+
+    def connect(source: str, field: str, destination: str, target: str) -> None:
+        edges.append({
+            "source": {"node_id": source, "field": field},
+            "destination": {"node_id": destination, "field": target},
+        })
+
+    nodes["control_collect"] = {"type": "collect", "id": "control_collect", "is_intermediate": True}
+    for index, control in enumerate(controlnets):
+        node_id = f"controlnet_{index}"
+        node = nodes[node_id] = {
+            "type": "controlnet",
+            "id": node_id,
+            "control_model": control["model"],
+            "control_weight": control["weight"],
+            "begin_step_percent": control["begin"],
+            "end_step_percent": control["end"],
+            "control_mode": control["control_mode"],
+            # InvokeAI scales the picture to the output size; cropping keeps its proportions.
+            "resize_mode": "crop_resize",
+            "is_intermediate": True,
+        }
+        picture = {"image_name": control["image_name"]}
+        if control["preprocess"] == "none":
+            node["image"] = picture
+        else:
+            preprocessor = f"control_preprocess_{index}"
+            nodes[preprocessor] = {
+                "type": CONTROL_PREPROCESSORS[control["preprocess"]],
+                "id": preprocessor,
+                "image": picture,
+                "is_intermediate": True,
+            }
+            connect(preprocessor, "image", node_id, "image")
+        connect(node_id, "control", "control_collect", "item")
+    connect("control_collect", "collection", "denoise", "control")
+
+
+def _controlnet_note(graph: dict) -> str:
+    """Name, key and base of every ControlNet in a graph; empty when it has none."""
+    lines = []
+    for node_id, node in sorted((graph.get("nodes") or {}).items()):
+        if node.get("type") == "controlnet":
+            model = node.get("control_model") or {}
+            lines.append(f"ControlNet: {model.get('name')} (key {model.get('key')}, base {model.get('base')})")
+    return "\n\n" + "\n".join(lines) if lines else ""
+
+
 async def create_text2img_graph(
     prompt: str,
     negative_prompt: str = "",
@@ -992,7 +1163,8 @@ async def create_text2img_graph(
     steps: int = 30,
     cfg_scale: float = 7.5,
     scheduler: str = "euler",
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    controlnets: Optional[list[dict]] = None,
 ) -> dict:
     """Create a text-to-image generation graph with optional LoRA and VAE support."""
 
@@ -1232,6 +1404,8 @@ async def create_text2img_graph(
         "nodes": nodes,
         "edges": edges
     }
+    if controlnets:
+        _add_controlnets(graph, controlnets)
 
     return graph
 
@@ -1248,7 +1422,8 @@ async def create_img2img_graph(
     steps: int = 30,
     cfg_scale: float = 7.5,
     scheduler: str = "euler",
-    seed: Optional[int] = None
+    seed: Optional[int] = None,
+    controlnets: Optional[list[dict]] = None,
 ) -> dict:
     """Create an image-to-image generation graph with optional LoRA and VAE support."""
 
@@ -1518,6 +1693,8 @@ async def create_img2img_graph(
         "nodes": nodes,
         "edges": edges
     }
+    if controlnets:
+        _add_controlnets(graph, controlnets)
 
     return graph
 
@@ -1623,6 +1800,102 @@ IdempotencyKey = Annotated[Optional[str], Field(
     ),
     min_length=1, max_length=128, pattern=IDENTIFIER_PATTERN,
 )]
+
+
+class ControlNetSpec(BaseModel):
+    """One ControlNet applied to the generation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    model_key: str = Field(
+        description=(
+            "Key of an installed ControlNet (list_models with model_type='controlnet'). Its base must equal "
+            "the main model's base (sd-1, sd-2 or sdxl), and it must be trained for the chosen preprocess."
+        ),
+        min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN,
+    )
+    image: str = Field(
+        description="Source of the control picture: an InvokeAI image_name or a path to an image file on the server",
+        min_length=1, max_length=4096,
+    )
+    preprocess: Literal[("none", *CONTROL_PREPROCESSORS)] = Field(
+        default="none",
+        description=(
+            "How InvokeAI turns the picture into a control image. depth: keeps the spatial layout of a scene, "
+            "e.g. to hold it consistent between video keyframes. canny: follows edges and outlines, e.g. of a "
+            "sketch. openpose: copies the body pose and only makes sense for people or human-like figures. "
+            "none: the picture already is a control image (a depth map, edge map or pose skeleton)."
+        ),
+    )
+    weight: float = Field(default=1.0, description="How strongly the control applies", ge=0.0, le=2.0)
+    begin: float = Field(default=0.0, description="Fraction of the denoising steps at which control starts", ge=0.0, le=1.0)
+    end: float = Field(default=1.0, description="Fraction of the steps at which control stops; greater than begin", ge=0.0, le=1.0)
+    control_mode: Literal["balanced", "more_prompt", "more_control"] = Field(
+        default="balanced", description="Which wins when the prompt and the control picture disagree",
+    )
+
+
+ControlNets = Annotated[
+    Optional[Annotated[list[ControlNetSpec], Field(max_length=MAX_CONTROLNETS)]],
+    Field(description=(
+        f"Up to {MAX_CONTROLNETS} ControlNets that make the result follow the layout, edges or pose of a picture. "
+        "The result keeps the requested size; a control picture with other proportions is center-cropped."
+    )),
+]
+
+
+async def _check_controlnets(specs: list[ControlNetSpec], model_key: Optional[str]) -> tuple[str, list[dict]]:
+    """Refuse a bad request before anything is uploaded or queued.
+
+    Returns the main model's key, so that the check and the graph use the same model.
+    """
+    for spec in specs:
+        if spec.begin >= spec.end:
+            raise ToolError(f"ControlNet begin ({spec.begin:g}) must be lower than end ({spec.end:g})")
+        if "/" in spec.image or "\\" in spec.image:
+            _safe_upload_path(spec.image)
+
+    model_key = model_key or await default_model_key()
+    base = (await get_model_info(model_key) or {}).get("base")
+    if base not in CONTROLNET_BASES:
+        raise ToolError(f"ControlNet needs an sd-1, sd-2 or sdxl main model; {model_key} has base {base}")
+
+    checked = []
+    for spec in specs:
+        try:
+            info = await get_model_info(spec.model_key)
+        except InvokeAIHTTPError as exc:
+            if exc.status_code != 404:
+                raise
+            info = None
+        if not info:
+            raise ToolError(
+                f"ControlNet model {spec.model_key} not found; see list_models with model_type='controlnet'"
+            )
+        if info.get("type") != "controlnet":
+            raise ToolError(f"Model {spec.model_key} is of type {info.get('type')}, not controlnet")
+        if any(info.get(field) is None for field in ("key", "hash", "name", "base")):
+            raise ToolError(f"ControlNet model {spec.model_key} has incomplete model information")
+        if info["base"] != base:
+            raise ToolError(
+                f"ControlNet {info['name']} is for {info['base']}, but the main model {model_key} is {base}; "
+                "choose a ControlNet of the same base or pass another model_key"
+            )
+        checked.append({
+            "model": {field: info[field] for field in ("key", "hash", "name", "base", "type")},
+            **spec.model_dump(exclude={"model_key"}),
+        })
+    return model_key, checked
+
+
+async def _upload_control_images(checked: list[dict]) -> list[dict]:
+    uploaded: dict[str, str] = {}  # one upload per file, however many ControlNets read it
+    for control in checked:
+        picture = control.pop("image")
+        if picture not in uploaded:
+            uploaded[picture] = await _resolve_image(picture)
+        control["image_name"] = uploaded[picture]
+    return checked
 
 
 async def _run_graph(graph: dict, tool: str, idempotency_key: Optional[str] = None) -> tuple[str, Optional[str]]:
@@ -1867,6 +2140,7 @@ async def get_generation_result(
                     text=_bounded_output(
                         f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\n"
                         f"Image URL (internal network only): {image_url}\n\nYou can view the image at (internal network only): {_view_url(image_name)}"
+                        f"{output.get('controlnet_note', '')}"
                     ),
                 ),
             ]
@@ -1890,21 +2164,27 @@ async def generate_image(
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     idempotency_key: IdempotencyKey = None,
+    controlnets: ControlNets = None,
 ) -> list[TextContent | ImageContent]:
     existing = await _lookup("generate_image", idempotency_key)
     if existing:
         return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Generating an image")
+    control = {}
+    if controlnets:
+        model_key, checked = await _check_controlnets(controlnets, model_key)
+        control["controlnets"] = await _upload_control_images(checked)
     graph = await create_text2img_graph(
         prompt=prompt, negative_prompt=negative_prompt, model_key=model_key,
         lora_key=lora_key, lora_weight=lora_weight, vae_key=vae_key,
         width=width, height=height, steps=steps, cfg_scale=cfg_scale,
-        scheduler=scheduler, seed=seed,
+        scheduler=scheduler, seed=seed, **control,
     )
+    note = _controlnet_note(graph)
     try:
         batch_id, image_name = await _run_graph(graph, "generate_image", idempotency_key)
     except GenerationPending as pending:
-        return _pending_result(pending)
+        return _pending_result(pending, note)
     if image_name is None:
         raise ToolError("Image generation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(image_name)
@@ -1913,7 +2193,7 @@ async def generate_image(
             type="text",
             text=_bounded_output(
                 f"Image generated successfully!\n\nBatch ID: {batch_id}\nImage Name: {image_name}\nImage URL (internal network only): {image_url}\n\n"
-                f"You can view the image at (internal network only): {_view_url(image_name)}"
+                f"You can view the image at (internal network only): {_view_url(image_name)}{note}"
             ),
         ),
         await _image_content(image_name),
@@ -1935,22 +2215,28 @@ async def img2img(
     lora_weight: Annotated[float, Field(description="LoRA weight/strength", ge=0.0, le=2.0)] = 1.0,
     vae_key: Annotated[Optional[str], Field(description="VAE model identifier (optional, overrides model's built-in VAE)", min_length=1, max_length=256, pattern=IDENTIFIER_PATTERN)] = None,
     idempotency_key: IdempotencyKey = None,
+    controlnets: ControlNets = None,
 ) -> list[TextContent | ImageContent]:
     existing = await _lookup("img2img", idempotency_key)
     if existing:
         return await get_generation_result(existing, int(MAX_WAIT_SECONDS))
     logger.info("Transforming an image")
+    checked = []
+    if controlnets:
+        model_key, checked = await _check_controlnets(controlnets, model_key)
     image_name = await _resolve_image(image_path)
+    control = {"controlnets": await _upload_control_images(checked)} if checked else {}
     graph = await create_img2img_graph(
         image_name=image_name, prompt=prompt, negative_prompt=negative_prompt,
         strength=strength, model_key=model_key, lora_key=lora_key,
         lora_weight=lora_weight, vae_key=vae_key, steps=steps,
-        cfg_scale=cfg_scale, scheduler=scheduler, seed=seed,
+        cfg_scale=cfg_scale, scheduler=scheduler, seed=seed, **control,
     )
+    note = _controlnet_note(graph)
     try:
         batch_id, result_name = await _run_graph(graph, "img2img", idempotency_key)
     except GenerationPending as pending:
-        return _pending_result(pending)
+        return _pending_result(pending, note)
     if result_name is None:
         raise ToolError("Image transformation returned no output image; inspect the InvokeAI queue.")
     image_url = await get_image_url(result_name)
@@ -1959,7 +2245,7 @@ async def img2img(
             type="text",
             text=_bounded_output(
                 f"Image transformation completed!\n\nBatch ID: {batch_id}\nOriginal: {image_name}\nResult: {result_name}\n"
-                f"Strength: {strength}\n\nImage URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(result_name)}"
+                f"Strength: {strength}\n\nImage URL (internal network only): {image_url}\n\nView at (internal network only): {_view_url(result_name)}{note}"
             ),
         ),
         await _image_content(result_name),
@@ -1992,6 +2278,25 @@ async def upscale_image_tool(
         ),
         await _image_content(upscaled),
         _resource_link("images", upscaled, "image/png"),
+    ]
+
+
+async def upload_image_tool(
+    data_base64: Annotated[str, Field(description=f"The image file (PNG, JPEG or WebP, at most {MAX_INLINE_UPLOAD_BYTES} bytes) as base64, without a data: prefix", min_length=1, max_length=MAX_INLINE_UPLOAD_CHARS)],
+    sha256: Annotated[Optional[str], Field(description="SHA-256 of the file in hex (optional, recommended): a file damaged on the way is refused", pattern=r"^[0-9A-Fa-f]{64}$")] = None,
+) -> list[TextContent | ImageContent]:
+    data, image_format, (width, height) = await asyncio.to_thread(_inline_image, data_base64, sha256)
+    logger.info("Uploading an image sent by the client")
+    image_name = await _upload(INLINE_UPLOAD_TYPES[image_format][0], data, INLINE_UPLOAD_TYPES[image_format][1])
+    return [
+        TextContent(
+            type="text",
+            text=_bounded_output(
+                f"Image uploaded.\n\nImage Name: {image_name}\nSize: {width}x{height}\n\n"
+                "Pass the Image Name as image_path to generate_video, img2img or upscale_image."
+            ),
+        ),
+        _resource_link("images", image_name, "image/png"),
     ]
 
 
@@ -2096,6 +2401,13 @@ if not READ_ONLY:
         description="Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image." + _WAIT_NOTE,
         annotations=CREATE_ANNOTATIONS,
     )(upscale_image_tool)
+    _published_tool(
+        name="upload_image", title="Upload Image",
+        description="Upload an image from the client to InvokeAI and return its image_name, to be used as image_path of generate_video, img2img or upscale_image. "
+        "For a file that is not on the server's disk. Creates a new image; each call uploads another copy.",
+        annotations=CREATE_ANNOTATIONS,
+    )(upload_image_tool)
+
 
 def main() -> None:
     """Run the MCP server over stdio."""

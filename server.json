@@ -108,32 +108,6 @@
           "isRequired": false,
           "isSecret": false,
           "default": "983040"
-        },
-        {
-          "name": "INVOKEAI_SHARE_DIR",
-          "description": "Directory for temporary download copies of finished videos, published by your web server; empty switches download links off. See \"Download links\".",
-          "isRequired": false,
-          "isSecret": false
-        },
-        {
-          "name": "INVOKEAI_SHARE_URL",
-          "description": "Public http(s) URL under which INVOKEAI_SHARE_DIR is served; required together with it.",
-          "isRequired": false,
-          "isSecret": false
-        },
-        {
-          "name": "INVOKEAI_SHARE_TTL_HOURS",
-          "description": "Hours a download link stays valid; expired copies are removed.",
-          "isRequired": false,
-          "isSecret": false,
-          "default": "24"
-        },
-        {
-          "name": "INVOKEAI_SHARE_MAX_BYTES",
-          "description": "Largest file in bytes copied for a download link.",
-          "isRequired": false,
-          "isSecret": false,
-          "default": "536870912"
         }
       ]
     }
@@ -173,7 +147,6 @@
               "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "queue_id": {
                   "default": "default",
@@ -184,7 +157,8 @@
                   "type": "string"
                 }
               },
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -198,7 +172,6 @@
               "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "model_type": {
                   "default": "main",
@@ -214,7 +187,8 @@
                   "type": "string"
                 }
               },
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -228,7 +202,6 @@
               "readOnlyHint": true
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "batch_id": {
                   "description": "Batch ID returned by a generation that was still running",
@@ -258,7 +231,8 @@
               "required": [
                 "batch_id"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -272,7 +246,6 @@
               "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "image_name of a previous generation, or a path to the first frame on the server",
@@ -367,7 +340,8 @@
                 "image_path",
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -381,7 +355,6 @@
               "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "prompt": {
                   "description": "The text prompt describing the image to generate",
@@ -527,12 +500,101 @@
                   ],
                   "default": null,
                   "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
+                },
+                "controlnets": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One ControlNet applied to the generation.",
+                        "properties": {
+                          "model_key": {
+                            "description": "Key of an installed ControlNet (list_models with model_type='controlnet'). Its base must equal the main model's base (sd-1, sd-2 or sdxl), and it must be trained for the chosen preprocess.",
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                            "type": "string"
+                          },
+                          "image": {
+                            "description": "Source of the control picture: an InvokeAI image_name or a path to an image file on the server",
+                            "maxLength": 4096,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "preprocess": {
+                            "default": "none",
+                            "description": "How InvokeAI turns the picture into a control image. depth: keeps the spatial layout of a scene, e.g. to hold it consistent between video keyframes. canny: follows edges and outlines, e.g. of a sketch. openpose: copies the body pose and only makes sense for people or human-like figures. none: the picture already is a control image (a depth map, edge map or pose skeleton).",
+                            "enum": [
+                              "none",
+                              "canny",
+                              "depth",
+                              "openpose",
+                              "hed",
+                              "pidi",
+                              "lineart",
+                              "lineart_anime",
+                              "mlsd",
+                              "normal",
+                              "shuffle",
+                              "face",
+                              "color"
+                            ],
+                            "type": "string"
+                          },
+                          "weight": {
+                            "default": 1.0,
+                            "description": "How strongly the control applies",
+                            "maximum": 2.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "begin": {
+                            "default": 0.0,
+                            "description": "Fraction of the denoising steps at which control starts",
+                            "maximum": 1.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "end": {
+                            "default": 1.0,
+                            "description": "Fraction of the steps at which control stops; greater than begin",
+                            "maximum": 1.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "control_mode": {
+                            "default": "balanced",
+                            "description": "Which wins when the prompt and the control picture disagree",
+                            "enum": [
+                              "balanced",
+                              "more_prompt",
+                              "more_control"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "model_key",
+                          "image"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Up to 3 ControlNets that make the result follow the layout, edges or pose of a picture. The result keeps the requested size; a control picture with other proportions is center-cropped."
                 }
               },
               "required": [
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -546,7 +608,6 @@
               "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the source image file to transform, OR image_name from a previous generation",
@@ -691,13 +752,102 @@
                   ],
                   "default": null,
                   "description": "Retry key of your choice. Repeating a call with the same key queues nothing new and returns the batch already queued under it, even if other arguments differ (kept about 7 days by InvokeAI). Refused when InvokeAI has no enqueue receipt API."
+                },
+                "controlnets": {
+                  "anyOf": [
+                    {
+                      "items": {
+                        "additionalProperties": false,
+                        "description": "One ControlNet applied to the generation.",
+                        "properties": {
+                          "model_key": {
+                            "description": "Key of an installed ControlNet (list_models with model_type='controlnet'). Its base must equal the main model's base (sd-1, sd-2 or sdxl), and it must be trained for the chosen preprocess.",
+                            "maxLength": 256,
+                            "minLength": 1,
+                            "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+                            "type": "string"
+                          },
+                          "image": {
+                            "description": "Source of the control picture: an InvokeAI image_name or a path to an image file on the server",
+                            "maxLength": 4096,
+                            "minLength": 1,
+                            "type": "string"
+                          },
+                          "preprocess": {
+                            "default": "none",
+                            "description": "How InvokeAI turns the picture into a control image. depth: keeps the spatial layout of a scene, e.g. to hold it consistent between video keyframes. canny: follows edges and outlines, e.g. of a sketch. openpose: copies the body pose and only makes sense for people or human-like figures. none: the picture already is a control image (a depth map, edge map or pose skeleton).",
+                            "enum": [
+                              "none",
+                              "canny",
+                              "depth",
+                              "openpose",
+                              "hed",
+                              "pidi",
+                              "lineart",
+                              "lineart_anime",
+                              "mlsd",
+                              "normal",
+                              "shuffle",
+                              "face",
+                              "color"
+                            ],
+                            "type": "string"
+                          },
+                          "weight": {
+                            "default": 1.0,
+                            "description": "How strongly the control applies",
+                            "maximum": 2.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "begin": {
+                            "default": 0.0,
+                            "description": "Fraction of the denoising steps at which control starts",
+                            "maximum": 1.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "end": {
+                            "default": 1.0,
+                            "description": "Fraction of the steps at which control stops; greater than begin",
+                            "maximum": 1.0,
+                            "minimum": 0.0,
+                            "type": "number"
+                          },
+                          "control_mode": {
+                            "default": "balanced",
+                            "description": "Which wins when the prompt and the control picture disagree",
+                            "enum": [
+                              "balanced",
+                              "more_prompt",
+                              "more_control"
+                            ],
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "model_key",
+                          "image"
+                        ],
+                        "type": "object"
+                      },
+                      "maxItems": 3,
+                      "type": "array"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "Up to 3 ControlNets that make the result follow the layout, edges or pose of a picture. The result keeps the requested size; a control picture with other proportions is center-cropped."
                 }
               },
               "required": [
                 "image_path",
                 "prompt"
               ],
-              "type": "object"
+              "type": "object",
+              "additionalProperties": false
             }
           },
           {
@@ -711,7 +861,6 @@
               "readOnlyHint": false
             },
             "inputSchema": {
-              "additionalProperties": false,
               "properties": {
                 "image_path": {
                   "description": "Path to the image file to upscale, OR image_name from a previous generation",
@@ -752,6 +901,46 @@
               },
               "required": [
                 "image_path"
+              ],
+              "type": "object",
+              "additionalProperties": false
+            }
+          },
+          {
+            "name": "upload_image",
+            "description": "Upload an image from the client to InvokeAI and return its image_name, to be used as image_path of generate_video, img2img or upscale_image. For a file that is not on the server's disk. Creates a new image; each call uploads another copy.",
+            "title": "Upload Image",
+            "annotations": {
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true
+            },
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "data_base64": {
+                  "description": "The image file (PNG, JPEG or WebP, at most 2097152 bytes) as base64, without a data: prefix",
+                  "maxLength": 2796204,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sha256": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9A-Fa-f]{64}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "SHA-256 of the file in hex (optional, recommended): a file damaged on the way is refused"
+                }
+              },
+              "required": [
+                "data_base64"
               ],
               "type": "object"
             }
