@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- A still-running job reports the current step's percentage, the running time and,
+  for videos, a rough time left based on finished ones.
 - Optional temporary download links for finished videos switched on by the operator in
   `/etc/mcp-server-invokeai/share.json`.
   Only MP4 files are published, links are reused per account, 2 GiB in total.
