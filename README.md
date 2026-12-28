@@ -21,10 +21,15 @@ This MCP server provides a seamless bridge between Claude Code and your local In
 - **Flexible Model Support**: Compatible with Stable Diffusion 1.5, SDXL, and custom fine-tuned models
 - **Comprehensive Parameter Control**: Fine-tune generation with width, height, steps, CFG scale, schedulers, and seeds
 - **Queue Management**: Monitor and track InvokeAI processing status
+- **Image-to-Video**: Animate a start image with Wan 2.2 (`generate_video`, fetched with `get_generation_result`)
+- **Results for remote clients**: Image previews, a 2×2 frame grid for videos, `invokeai://` resources and optional temporary download links, so a client outside InvokeAI's network still gets the result
+- **Safe waiting and retries**: Short, bounded waits with progress notifications and `idempotency_key`, so a lost answer never queues a job twice
 
 ## Prerequisites
 
-- **InvokeAI**: A running instance (v4.0+) accessible at `http://127.0.0.1:9090` (or custom URL)
+- **InvokeAI**: A running instance (v4.0+) accessible at `http://127.0.0.1:9090` (or custom URL).
+  `generate_video` needs a release with the Wan 2.2 nodes and models, and `idempotency_key`
+  needs the `enqueue_batch/receipt` API (detected at run time, see below).
 - **Claude Code**: Anthropic's Claude CLI tool installed and configured
 - **Python**: Version 3.10 or higher
 - **Hardware**: GPU with sufficient VRAM for your chosen models (see [Model Requirements](#model-requirements))
@@ -58,13 +63,9 @@ The easiest way to install the InvokeAI MCP server:
 pip install mcp-server-invokeai
 ```
 
-Then register with Claude Code:
+Then register with Claude Code (the same command on Linux, macOS, WSL and Windows):
 
 ```bash
-# Linux/macOS/WSL
-claude mcp add --scope user invokeai python -m mcp_server_invokeai
-
-# Windows
 claude mcp add --scope user invokeai python -m mcp_server_invokeai
 ```
 
@@ -110,7 +111,7 @@ pip install -e .
 | ---------------------- | ------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------ |
 | `INVOKEAI_BASE_URL`    | `http://127.0.0.1:9090`               | No     | HTTP(S) API URL; no credentials, query or fragment. Local/private addresses are intentional for InvokeAI.          |
 | `INVOKEAI_EMAIL`       | —                                     | No     | Sign-in name for an InvokeAI in multi-user mode; set together with the password. Give each user their own account. |
-| `INVOKEAI_PASSWORD`    | —                                     | No     | Password of that account (secret). The token is renewed automatically when it expires.                            |
+| `INVOKEAI_PASSWORD`    | —                                     | Yes    | Password of that account (secret). The token is renewed automatically when it expires.                            |
 | `INVOKEAI_ALLOW_INSECURE_AUTH` | `false`                       | No     | Allow sign-in over plain HTTP to a non-loopback InvokeAI. The password is then readable on the network.           |
 | `INVOKEAI_READ_ONLY`   | `false`                               | No     | `true`, `1` or `yes` disables registration of all image-creating tools.                                            |
 | `INVOKEAI_UPLOAD_ROOT` | Home and system temporary directories | No     | Allowed upload roots, separated by `:` on Unix or `;` on Windows. Symlinks are resolved before confinement checks. |
@@ -179,16 +180,14 @@ If you installed from source, register with Claude Code:
 
 ```bash
 claude mcp add --scope user invokeai \
-  ~/invokeai-mcp-server/venv/bin/python \
-  ~/invokeai-mcp-server/invokeai_mcp_server.py
+  ~/mcp-server-invokeai/venv/bin/python -m mcp_server_invokeai
 ```
 
 **Windows:**
 
 ```bash
 claude mcp add --scope user invokeai ^
-  C:\path\to\invokeai-mcp-server\venv\Scripts\python.exe ^
-  C:\path\to\invokeai-mcp-server\invokeai_mcp_server.py
+  C:\path\to\mcp-server-invokeai\venv\Scripts\python.exe -m mcp_server_invokeai
 ```
 
 ### Verify Installation
@@ -236,9 +235,21 @@ pays for it in tokens, so send a small copy.
 
 Queue a short video that animates a start image (Wan 2.2 A14B image-to-video) and
 return its `batch_id` at once; fetch the result with `get_generation_result`.
-`image_path` is the name of an image in InvokeAI or a file on the server;
-`prompt` describes the movement. Defaults: 832×480, 33 frames at 16 fps, 4 steps.
-`include_media` is described under [Getting the results to the client](#getting-the-results-to-the-client).
+
+**Parameters:**
+
+- `image_path` (string, required): `image_name` of an image in InvokeAI, or a file on the server
+- `prompt` (string, required): The movement to animate
+- `width` / `height` (integer, optional, default 832 / 480): Video size, 256-1280 px, multiples of 16
+- `num_frames` (integer, optional, default 33): Frame count, `4n+1` (33 ≈ 2 s at 16 fps), 5-81
+- `fps` (integer, optional, default 16): Frames per second, 8-30
+- `steps` (integer, optional, default 4): Denoising steps; the installed LoRAs are made for 4
+- `seed` (integer, optional): Random seed for reproducibility
+- `idempotency_key` (string, optional): See [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
+- `include_media` (optional): Used only when a repeated `idempotency_key` finds the video finished; see [Getting the results to the client](#getting-the-results-to-the-client)
+
+Small one-sided motion is unreliable: in two tests on 2026-12-27 a prompted
+wink with one eye came out as both eyes narrowing.
 
 InvokeAI needs the Wan 2.2 I2V high and low noise models, both step-distilled
 LoRAs, the Wan VAE and the UMT5 encoder. The returned video URL requires an
@@ -262,6 +273,7 @@ Generate images from text prompts with optional LoRA support.
 - `lora_key` (string, optional): LoRA model identifier for fine-tuned style control
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
+- `idempotency_key` (string, optional): Retry key, see [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
 - `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
@@ -294,6 +306,7 @@ Transform existing images using text guidance with optional LoRA support.
 - `lora_key` (string, optional): LoRA model identifier for fine-tuned style control
 - `lora_weight` (float, optional, default: 1.0): LoRA strength (0.0-2.0)
 - `vae_key` (string, optional): VAE model identifier to override model's built-in VAE
+- `idempotency_key` (string, optional): Retry key, see [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
 - `controlnets` (list, optional, max 3): see [ControlNet](#controlnet)
 
 **Example:**
@@ -385,6 +398,7 @@ Enhance image resolution using AI upscaling.
 
 - `image_path` (string, required): Path to image or `image_name` from previous generation
 - `model_key` (string, optional): Specific upscaling model (auto-selects if omitted)
+- `idempotency_key` (string, optional): Retry key, see [Waiting, progress and safe retries](#waiting-progress-and-safe-retries)
 
 **Example:**
 
@@ -476,9 +490,12 @@ Raise the two variables only if **every** client on the way has a larger
 `max_sse_event_size`. Use `inline` only when needed: a client may put the base64
 text into the model's context.
 
-**mcprack.** Resources work through the address of the single server. The
-aggregated endpoint renames resource URIs, so a `resource_link` from a tool
-may not resolve there.
+**mcprack.** Resources work through the address of the single server and
+through the aggregated endpoint. The aggregate namespaces resource URIs
+(`invokeai://invokeai_/videos/<name>` instead of `invokeai://videos/<name>`)
+and rewrites the `resource_link` in tool answers the same way, so read the
+URI exactly as the answer gives it; do not build it from the template.
+Checked on 2026-12-27: a 224 KB video read through the aggregate.
 
 ### Progress of a running job
 
@@ -512,7 +529,10 @@ Only videos from the listed InvokeAI addresses are published:
 ```
 
 **Anyone who has the link can download the file, without signing in,** until it
-expires (`ttl_hours`, 24). The server removes expired copies when
+expires (`ttl_hours`, 24). While sharing is enabled, a link is made for every
+finished video a caller asks about; there is no per-call opt-out yet. The link
+goes into the tool answer and so into the model's context and any saved chat
+history. The server removes expired copies when
 it next creates a link; run a timer too if they must disappear on time.
 
 Only MP4 files are published, a link is reused only for the same InvokeAI URL and
@@ -537,12 +557,15 @@ Alias /invokeai-files/ /var/lib/invokeai-share/
         Require all granted
     </FilesMatch>
     Header set Content-Disposition attachment
+    Header set X-Content-Type-Options nosniff
 </Directory>
 ```
 
+`Header` needs `mod_headers` (`a2enmod headers`).
+
 Under systemd with `ProtectSystem=strict` add the directory to `ReadWritePaths=`.
 
-## Kompatibilita výstupů
+## Output compatibility
 
 A published output schema is never removed or narrowed. Clients keep `tools/list`
 for the whole connection and the mcprack relay sends no `list_changed`, so after an
@@ -663,6 +686,9 @@ All workflows are automatically constructed and managed by the server based on t
 | Upscaling fails     | No Spandrel models    | Install upscaling models in InvokeAI                                      |
 | SDXL + LoRA issues  | Model incompatibility | Ensure LoRA base type matches SDXL model                                  |
 | Black images (SDXL) | Corrupt/missing VAE   | Use VAE override: `vae_key: "sdxl.vae"` or `vae_key: "sdxl-vae-fp16-fix"` |
+| "SSE stream ended without a response" | Answer over the client's 1 MiB event limit, or a proxy cut a long wait | Keep `INVOKEAI_MAX_RESPONSE_BYTES` / `INVOKEAI_MAX_WAIT_SECONDS` at their defaults, see "Size limits" |
+| "has an output schema but did not return structured content" | Client still holds `tools/list` of an older release | Reconnect the client; check the queue before queuing again (see "Output compatibility") |
+| Batch canceled, no output | InvokeAI restarted, e.g. out of memory during a video | Run one video at a time; queue again only with a new `idempotency_key` |
 
 ### Uninstalling
 
@@ -711,6 +737,12 @@ dpkg-buildpackage -us -uc -b
 ```
 mcp-server-invokeai/
 ├── mcp_server_invokeai/      # Server implementation and CLI
+│   ├── server.py              # Tools, resources, InvokeAI client
+│   ├── media.py               # Video frame grid (ffmpeg)
+│   ├── estimate.py            # Time estimate of a running video job
+│   └── share.py               # Temporary download links
+├── tests/                     # pytest suite, frozen output schemas in tests/data/
+├── debian/                    # Debian packaging and DEP-8 smoke test
 ├── invokeai_mcp_server.py    # Compatibility module
 ├── server.json              # Canonical registry/catalog metadata
 ├── requirements.txt           # Python dependencies
