@@ -729,6 +729,45 @@
               ],
               "type": "object"
             }
+          },
+          {
+            "name": "upload_image",
+            "description": "Upload an image from the client to InvokeAI and return its image_name, to be used as image_path of generate_video, img2img or upscale_image. For a file that is not on the server's disk. Creates a new image; each call uploads another copy.",
+            "title": "Upload Image",
+            "annotations": {
+              "readOnlyHint": false,
+              "destructiveHint": false,
+              "idempotentHint": false,
+              "openWorldHint": true
+            },
+            "inputSchema": {
+              "additionalProperties": false,
+              "properties": {
+                "data_base64": {
+                  "description": "The image file (PNG, JPEG or WebP, at most 2097152 bytes) as base64, without a data: prefix",
+                  "maxLength": 2796204,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "sha256": {
+                  "anyOf": [
+                    {
+                      "pattern": "^[0-9A-Fa-f]{64}$",
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "default": null,
+                  "description": "SHA-256 of the file in hex (optional, recommended): a file damaged on the way is refused"
+                }
+              },
+              "required": [
+                "data_base64"
+              ],
+              "type": "object"
+            }
           }
         ],
         "uuid": "2a098b71-e4ec-441b-932a-b34212aaadba"

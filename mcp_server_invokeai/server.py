@@ -6,7 +6,9 @@ Provides tools for image generation using a local InvokeAI instance.
 
 import asyncio
 import base64
+import binascii
 import functools
+import hashlib
 import inspect
 import io
 import ipaddress
@@ -111,6 +113,12 @@ PROGRESS_SECONDS = 5.0  # nor send MCP progress more often than this
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+# An image sent by the client inside the tool call, decoded; the call carries it as base64.
+MAX_INLINE_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_INLINE_UPLOAD_CHARS = (MAX_INLINE_UPLOAD_BYTES + 2) // 3 * 4
+MAX_INLINE_UPLOAD_PIXELS = 40_000_000
+INLINE_UPLOAD_TYPES = {"PNG": ("upload.png", "image/png"), "JPEG": ("upload.jpg", "image/jpeg"),
+                       "WEBP": ("upload.webp", "image/webp")}
 MAX_API_RESPONSE_BYTES = 2 * 1024 * 1024  # an answer of the InvokeAI API
 MAX_ERROR_CHARS = 500
 # Full-size download; a 4x upscale PNG is tens of megabytes. Only a preview is returned.
@@ -1011,15 +1019,37 @@ async def upload_image(image_path: str) -> str:
         mime = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".png": "image/png"}[
             Path(image_path).suffix.lower()
         ]
-        files = {'file': (os.path.basename(image_path), f, mime)}
-        response = await _request("POST",
-            "/api/v1/images/upload",
-            params={"image_category": "general", "is_intermediate": "false"},
-            files=files,
-        )
-        response.raise_for_status()
-        data = response.json()
-        return data["image_name"]
+        return await _upload(os.path.basename(image_path), f, mime)
+
+
+async def _upload(file_name: str, content: Any, mime: str) -> str:
+    response = await _request("POST",
+        "/api/v1/images/upload",
+        params={"image_category": "general", "is_intermediate": "false"},
+        files={"file": (file_name, content, mime)},
+    )
+    response.raise_for_status()
+    return response.json()["image_name"]
+
+
+def _inline_image(data_base64: str, sha256: Optional[str]) -> tuple[bytes, str, tuple[int, int]]:
+    """Decode and check an image sent by the client: the data, its format and size."""
+    try:
+        data = base64.b64decode(data_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ToolError("data_base64 is not valid base64; send only the encoded file, without a data: prefix.") from None
+    if len(data) > MAX_INLINE_UPLOAD_BYTES:
+        raise ToolError(f"The image is too large to upload (limit {MAX_INLINE_UPLOAD_BYTES} bytes); send a smaller copy.")
+    if sha256 and hashlib.sha256(data).hexdigest() != sha256.lower():
+        raise ToolError("The image does not match sha256: it was damaged on the way. Nothing was uploaded.")
+    try:
+        with Image.open(io.BytesIO(data), formats=list(INLINE_UPLOAD_TYPES)) as image:
+            if image.width * image.height > MAX_INLINE_UPLOAD_PIXELS:
+                raise ToolError("The image has too many pixels to upload; send a smaller copy.")
+            image.load()  # a truncated file fails here, not later in InvokeAI
+            return data, image.format, image.size
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise ToolError("The data is not a complete PNG, JPEG or WebP image. Nothing was uploaded.") from None
 
 
 async def list_models(model_type: str = "main") -> list:
@@ -2064,6 +2094,25 @@ async def upscale_image_tool(
     ]
 
 
+async def upload_image_tool(
+    data_base64: Annotated[str, Field(description=f"The image file (PNG, JPEG or WebP, at most {MAX_INLINE_UPLOAD_BYTES} bytes) as base64, without a data: prefix", min_length=1, max_length=MAX_INLINE_UPLOAD_CHARS)],
+    sha256: Annotated[Optional[str], Field(description="SHA-256 of the file in hex (optional, recommended): a file damaged on the way is refused", pattern=r"^[0-9A-Fa-f]{64}$")] = None,
+) -> list[TextContent | ImageContent]:
+    data, image_format, (width, height) = await asyncio.to_thread(_inline_image, data_base64, sha256)
+    logger.info("Uploading an image sent by the client")
+    image_name = await _upload(INLINE_UPLOAD_TYPES[image_format][0], data, INLINE_UPLOAD_TYPES[image_format][1])
+    return [
+        TextContent(
+            type="text",
+            text=_bounded_output(
+                f"Image uploaded.\n\nImage Name: {image_name}\nSize: {width}x{height}\n\n"
+                "Pass the Image Name as image_path to generate_video, img2img or upscale_image."
+            ),
+        ),
+        _resource_link("images", image_name, "image/png"),
+    ]
+
+
 def _resource_name(name: str) -> str:
     if len(name) > 256 or not re.fullmatch(IDENTIFIER_PATTERN, name):
         raise ResourceError("Invalid file name.")
@@ -2165,6 +2214,13 @@ if not READ_ONLY:
         description="Upscale an image to higher resolution using AI upscaling (typically 2x-4x). Creates a new image." + _WAIT_NOTE,
         annotations=CREATE_ANNOTATIONS,
     )(upscale_image_tool)
+    _published_tool(
+        name="upload_image", title="Upload Image",
+        description="Upload an image from the client to InvokeAI and return its image_name, to be used as image_path of generate_video, img2img or upscale_image. "
+        "For a file that is not on the server's disk. Creates a new image; each call uploads another copy.",
+        annotations=CREATE_ANNOTATIONS,
+    )(upload_image_tool)
+
 
 def main() -> None:
     """Run the MCP server over stdio."""

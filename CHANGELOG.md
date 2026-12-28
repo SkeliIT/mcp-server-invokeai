@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `upload_image`: send an image (base64, optional `sha256`) from the client and get its
+  `image_name` for `generate_video`, `img2img` and `upscale_image`.
 - A still-running job reports the current step's percentage, the running time and,
   for videos, a rough time left based on finished ones.
 - Optional temporary download links for finished videos switched on by the operator in
