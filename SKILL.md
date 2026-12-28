@@ -12,6 +12,7 @@ Uses the tools of `mcp-server-invokeai` (InvokeAI REST API, default `http://127.
 1. `list_models` (`model_type`: main, vae, lora, controlnet, embedding, spandrel_image_to_image) to find a `model_key` when the user wants a specific model; omit it to use the default.
 2. `generate_image` for text-to-image; `img2img` to transform an existing image; `upscale_image` to enlarge one.
 3. Results return an `image_name` that can be passed as `image_path` to `img2img`/`upscale_image` to chain steps.
+- To follow the layout, edges or pose of a picture, pass `controlnets` to `generate_image`/`img2img`: `preprocess` `depth` keeps a scene (e.g. between video keyframes), `canny` follows a sketch, `openpose` copies a person's pose. The ControlNet must match the main model's base and the preprocessing.
 - `generate_video` animates a start image; it only queues the job (many minutes), so collect it later with `get_generation_result` and never queue it twice.
 - `upload_image` sends a small image from the client (base64, with `sha256`) and returns its `image_name`; use it when the file is not on the server's disk.
 4. If a generation answers that it is still running, call `get_generation_result` with the returned `batch_id` (repeat while pending); do not start a new generation. A finished video shows a preview; do not ask for `include_media="inline"` unless the whole file is needed, and read the `invokeai://` resource to get the file.
