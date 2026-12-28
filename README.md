@@ -471,6 +471,14 @@ text into the model's context.
 aggregated endpoint renames resource URIs, so a `resource_link` from a tool
 may not resolve there.
 
+### Progress of a running job
+
+When the wait ends before the result, the answer says how long the job has been
+running and the percentage of InvokeAI's **current step** (not of the whole job).
+For videos it adds a rough time left, taken from up to five videos finished
+earlier on the same InvokeAI and scaled by size, length and steps. Without any
+such video, or when the job already takes longer, it says the time is unknown.
+
 ### Download links
 
 An embedded file is limited to about half a megabyte and not every client can
