@@ -2,6 +2,7 @@ mcp-server-invokeai (1.0.2-1) UNRELEASED; urgency=medium
 
   * Optional temporary download links for finished videos
     (INVOKEAI_SHARE_DIR, INVOKEAI_SHARE_URL).
+  * New tool upload_image: send an image from the client as base64.
   * Align package, module and entry point naming; retain legacy compatibility.
   * Add canonical server.json with stable UUID and introspected tool schemas.
   * Validate inputs, bound responses and redact backend transport errors.

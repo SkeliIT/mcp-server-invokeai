@@ -222,10 +222,19 @@ After registration, restart Claude Code or start a new conversation to access th
 | `generate_image`   | CREATE           | No        | No          | No         | Yes        |
 | `img2img`          | CREATE           | No        | No          | No         | Yes        |
 | `upscale_image`    | CREATE           | No        | No          | No         | Yes        |
+| `upload_image`     | CREATE           | No        | No          | No         | Yes        |
 
 Image tools enqueue jobs and create new images; they never replace or delete
 the source image. No destructive tools exist, so the companion need not force
 read-only mode by default.
+
+#### `upload_image`
+
+Upload an image that is not on the server's disk, and get the `image_name` to pass as
+`image_path` to `generate_video`, `img2img` or `upscale_image`. `data_base64` is the
+file (PNG, JPEG or WebP, at most 2 MiB) without a `data:` prefix. With the optional
+`sha256` a file damaged on the way is refused. A model that writes the base64 itself
+pays for it in tokens, so send a small copy.
 
 #### `generate_video`
 
@@ -446,7 +455,7 @@ upgrade they still validate answers against the old schema. A tool that once had
 a schema and answers without matching `structuredContent` fails in the client,
 even though the job was queued — and an agent then queues it again.
 
-`generate_video`, `generate_image`, `img2img`, `upscale_image`, `get_queue_status`
+`generate_video`, `generate_image`, `img2img`, `upscale_image`, `upload_image`, `get_queue_status`
 and `list_models` therefore always answer with `structuredContent`
 `{"result": "<the text of the answer>"}` next to the content blocks. Media are only
 in the content blocks. `get_generation_result` never had a schema and has none.

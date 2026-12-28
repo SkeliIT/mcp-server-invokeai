@@ -33,7 +33,7 @@ def test_every_tool_has_title_and_annotations(monkeypatch):
     tools = _tools(monkeypatch)
     assert {t.name for t in tools} == {
         "generate_image", "img2img", "upscale_image", "list_models", "get_queue_status",
-        "get_generation_result", "generate_video",
+        "get_generation_result", "generate_video", "upload_image",
     }
     for t in tools:
         assert t.title and t.title != t.name
