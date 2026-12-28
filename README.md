@@ -119,10 +119,6 @@ pip install -e .
 | `INVOKEAI_MAX_WAIT_SECONDS` | `25`                          | No     | Longest time one tool call waits for a job; longer `wait_seconds` and `INVOKEAI_GENERATION_TIMEOUT` are shortened to it. |
 | `INVOKEAI_MAX_INLINE_BYTES` | `524288`                      | No     | Largest file in bytes, before base64, sent inline or through `resources/read`; `0` switches both off. |
 | `INVOKEAI_MAX_RESPONSE_BYTES` | `983040`                    | No     | Largest whole tool or `resources/read` response, at least `262144`. See "Size limits". |
-| `INVOKEAI_SHARE_DIR` | — | No | Directory for temporary download copies of finished videos, published by your web server; empty switches download links off. See "Download links". |
-| `INVOKEAI_SHARE_URL` | — | No | Public http(s) URL under which INVOKEAI_SHARE_DIR is served; required together with it. |
-| `INVOKEAI_SHARE_TTL_HOURS` | `24` | No | Hours a download link stays valid; expired copies are removed. |
-| `INVOKEAI_SHARE_MAX_BYTES` | `536870912` | No | Largest file in bytes copied for a download link. |
 
 No credential parameters are accepted or logged. Do not put credentials in the
 API URL. For an InvokeAI in multi-user mode set `INVOKEAI_EMAIL` and
@@ -414,18 +410,44 @@ text into the model's context.
 aggregated endpoint renames resource URIs, so a `resource_link` from a tool
 may not resolve there.
 
+### Progress of a running job
+
+When the wait ends before the result, the answer says how long the job has been
+running and the percentage of InvokeAI's **current step** (not of the whole job).
+For videos it adds a rough time left, taken from up to five videos finished
+earlier on the same InvokeAI and scaled by size, length and steps. Without any
+such video, or when the job already takes longer, it says the time is unknown.
+
 ### Download links
 
 An embedded file is limited to about half a megabyte and not every client can
-save it. With `INVOKEAI_SHARE_DIR` and `INVOKEAI_SHARE_URL` set, a finished video
-is also copied to `<dir>/<random code>/<video name>` and the answer of
-`generate_video` / `get_generation_result` contains
+save it. The operator can have a finished video also copied to
+`<dir>/<random code>/<video name>`; the answer of
+`generate_video` / `get_generation_result` then contains
 `<url>/<random code>/<video name>`: the original file, downloadable in a browser
 from anywhere.
 
+It is switched on by `/etc/mcp-server-invokeai/share.json`, deliberately not by
+environment variables, so that users of a multi-user gateway cannot enable it.
+Only videos from the listed InvokeAI addresses are published:
+
+```json
+{
+  "directory": "/var/lib/invokeai-share",
+  "url": "https://mcp.example.com/invokeai-files",
+  "invokeai_urls": ["http://invokeai.example.lan:9090"],
+  "ttl_hours": 24,
+  "max_bytes": 536870912
+}
+```
+
 **Anyone who has the link can download the file, without signing in,** until it
-expires (`INVOKEAI_SHARE_TTL_HOURS`, 24). The server removes expired copies when
+expires (`ttl_hours`, 24). The server removes expired copies when
 it next creates a link; run a timer too if they must disappear on time.
+
+Only MP4 files are published, a link is reused only for the same InvokeAI URL and
+account, and all copies together may take at most 2 GiB. Let the web server serve
+`*.mp4` only.
 
 The server does not serve HTTP itself. The files are world-readable so that the
 web server can read them; restrict the directory above them, for example:
@@ -440,7 +462,10 @@ Alias /invokeai-files/ /var/lib/invokeai-share/
 <Directory /var/lib/invokeai-share>
     Options None
     AllowOverride None
-    Require all granted
+    Require all denied
+    <FilesMatch "\.mp4$">
+        Require all granted
+    </FilesMatch>
     Header set Content-Disposition attachment
 </Directory>
 ```

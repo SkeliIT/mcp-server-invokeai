@@ -36,7 +36,7 @@ from mcp.types import (
 from pydantic import Field
 
 from mcp_server_invokeai import media
-from mcp_server_invokeai.share import ShareStore
+from mcp_server_invokeai import estimate, share
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -108,6 +108,7 @@ MAX_INLINE_BYTES = _byte_limit(
     "INVOKEAI_MAX_INLINE_BYTES", os.environ.get("INVOKEAI_MAX_INLINE_BYTES"), 512 * 1024,
 )
 POLL_SECONDS = 2.0  # never ask InvokeAI about a batch more often than this
+PENDING_DETAILS_SECONDS = 5.0  # the most that reading step and history may add
 PROGRESS_SECONDS = 5.0  # nor send MCP progress more often than this
 DEFAULT_QUEUE_ID = "default"
 ALLOWED_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -296,6 +297,8 @@ async def _request(method: str, path: str, **kwargs: Any) -> httpx.Response:
                 body.extend(chunk)
             result = httpx.Response(
                 response.status_code, content=bytes(body), request=response.request,
+                # InvokeAI's clock, for running times
+                headers={k: response.headers[k] for k in ("date",) if k in response.headers},
             )
             try:
                 result.json()
@@ -428,11 +431,8 @@ def _resource_limit(uri: str) -> int:
     return min(MAX_INLINE_BYTES, room // 4 * 3)
 
 
-SHARES = ShareStore(
-    os.environ.get("INVOKEAI_SHARE_DIR", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_URL", "").strip(),
-    os.environ.get("INVOKEAI_SHARE_TTL_HOURS", ""),
-    os.environ.get("INVOKEAI_SHARE_MAX_BYTES", ""),
+SHARES = share.from_config(
+    share.CONFIG_FILE, INVOKEAI_BASE_URL, f"{INVOKEAI_BASE_URL}\n{os.environ.get('INVOKEAI_EMAIL', '')}",
 )
 
 
@@ -756,11 +756,12 @@ async def _batch_failure(batch_id: str, queue_id: str) -> str:
 class GenerationPending(Exception):
     """The batch is still running in InvokeAI when the wait budget ran out."""
 
-    def __init__(self, batch_id: str, elapsed: float, status: dict | None = None):
+    def __init__(self, batch_id: str, elapsed: float, status: dict | None = None, details: str = ""):
         super().__init__(f"Batch {batch_id} still running after {elapsed:g} s")
         self.batch_id = batch_id
         self.elapsed = elapsed
         self.status = status or {}
+        self.details = details
 
 
 def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
@@ -774,7 +775,7 @@ def _pending_result(exc: GenerationPending) -> list[TextContent | ImageContent]:
     return [TextContent(
         type="text",
         text=(
-            f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}\n\n"
+            f"The result is still being generated in InvokeAI (waited {exc.elapsed:g} s).{progress}{exc.details}\n\n"
             f"Batch ID: {exc.batch_id}\n\n"
             f"The job is running: call get_generation_result with batch_id=\"{exc.batch_id}\" again to wait for "
             "and fetch the result. Do not queue it again."
@@ -816,6 +817,70 @@ async def _denoising_step(batch_id: str, queue_id: str) -> str:
     except (ToolError, ValueError, TypeError, AttributeError):
         pass
     return ""
+
+
+async def _queue_item(queue_id: str, item_id: Any) -> tuple[dict, Optional[str]]:
+    response = await _request("GET", f"/api/v1/queue/{queue_id}/i/{int(item_id)}", timeout=5)
+    return response.json(), response.headers.get("date")
+
+
+async def _finished_videos(queue_id: str) -> list[tuple[float, float]]:
+    """(work, seconds) of up to 5 recently finished videos, looking at no more than 10 items."""
+    listed = (await _request(
+        "GET", f"/api/v1/queue/{queue_id}/item_ids", params={"order_dir": "DESC", "limit": 50}, timeout=5,
+    )).json().get("item_ids", [])[:50]
+    summaries = (await _request(
+        "POST", f"/api/v1/queue/{queue_id}/item_summaries_by_ids", json={"item_ids": listed}, timeout=5,
+    )).json()
+    history: list[tuple[float, float]] = []
+    finished = [s for s in summaries if s.get("status") == "completed" and estimate.duration(s)]
+    for summary in sorted(finished, key=lambda s: s.get("item_id", 0), reverse=True)[:10]:
+        item, _ = await _queue_item(queue_id, summary["item_id"])
+        work = estimate.video_work(item)
+        if work:
+            history.append((work, estimate.duration(summary)))
+            if len(history) == 5:
+                break
+    return history
+
+
+async def _pending_details(batch_id: str, queue_id: str) -> str:
+    """Current step and time estimate of a running batch; "" for whatever cannot be read."""
+    text = ""
+    try:
+        item_id = _ITEM_IDS.get(batch_id)
+        if item_id is None:
+            found = await _batch_item(batch_id, queue_id)
+            if found is None:
+                return ""
+            item_id = found.get("item_id")
+            _remember_item(batch_id, [item_id])
+        item, date = await _queue_item(queue_id, item_id)
+        ran = 0.0
+        if item.get("status") == "in_progress":
+            started = estimate.parse_time(item.get("started_at"))
+            if started:
+                ran = max(0.0, (estimate.server_now(date) - started).total_seconds())
+                text += f"\nRunning for {estimate.human(ran)}."
+            step = await _denoising_step(batch_id, queue_id)
+            if step:
+                text += f"\nCurrent step: {step} (of this step only, not of the whole job)."
+        elif item.get("status") == "pending":
+            text += "\nNot started yet; the estimate does not include the jobs queued ahead of it."
+        work = estimate.video_work(item)
+        if work:
+            history = await _finished_videos(queue_id)
+            expected = estimate.expected_seconds(work, history)
+            if expected is None:
+                text += "\nTime left: unknown, there is no finished video to compare with."
+            elif ran >= expected:
+                text += f"\nIt is taking longer than usual (about {estimate.human(expected)}); time left unknown."
+            else:
+                text += (f"\nEstimated time left: about {estimate.human(expected - ran)} "
+                         f"(rough, from {len(history)} finished video(s)).")
+    except (ToolError, httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        pass  # an estimate must never break the answer
+    return text
 
 
 async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, timeout: float | None = None) -> dict:
@@ -892,7 +957,11 @@ async def wait_for_completion(batch_id: str, queue_id: str = DEFAULT_QUEUE_ID, t
         # Out of budget: the job is still running, so say so instead of failing.
         elapsed = loop.time() - start_time
         if elapsed + POLL_SECONDS > timeout:
-            raise GenerationPending(batch_id, round(elapsed), status_data)
+            try:
+                details = await asyncio.wait_for(_pending_details(batch_id, queue_id), PENDING_DETAILS_SECONDS)
+            except asyncio.TimeoutError:
+                details = ""
+            raise GenerationPending(batch_id, round(elapsed), status_data, details)
 
         if context is not None and (reported is None or loop.time() - reported >= PROGRESS_SECONDS):
             reported = loop.time()

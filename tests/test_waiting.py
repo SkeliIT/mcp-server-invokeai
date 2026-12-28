@@ -163,7 +163,8 @@ def test_progress_is_sent_with_a_progress_token(setup):
 def test_nothing_extra_happens_without_a_progress_token(setup):
     mod, backend, _ = setup()
     asyncio.run(mod.mcp.call_tool("get_generation_result", {"batch_id": "b1", "wait_seconds": 25}))
-    assert not [p for p in backend.requests if p.endswith(("/previews", "/item_ids"))]
+    # only the closing "still running" answer reads them, once
+    assert len([p for p in backend.requests if p.endswith("/previews")]) <= 1
 
 
 def _video(mod, **extra):
